@@ -730,8 +730,6 @@ h5.md-h, h6.md-h { font-size: calc(15rem / 17); color: var(--secondary); }
 }
 .capgo-pill:active { opacity: 0.6; }
 .capgo-pill .capgo-logo { width: 34px; height: 34px; border-radius: 50%; box-shadow: none; }
-.about-check { margin-top: 10px; min-height: 36px; padding: 0 12px; color: var(--secondary); font-size: calc(15rem / 17); }
-.about-check[disabled] { opacity: 0.6; }
 
 /* ------------------------------------------------------------- app result card */
 
@@ -834,15 +832,15 @@ h5.md-h, h6.md-h { font-size: calc(15rem / 17); color: var(--secondary); }
 .app-card-open:active, .avatar:active, .bubble:active, .capgo-pill:active, .switch-btn:active, .btn:active {
   transform: scale(0.96);
 }
-.card-link:active, .app-card-undo:active, .about-check:active, .segment button:active, .md-link:active, .activity-summary:active, .w-btn:active {
+.card-link:active, .app-card-undo:active, .segment button:active, .md-link:active, .activity-summary:active, .w-btn:active {
   opacity: 0.5;
 }
 .card-primary[disabled]:active, .btn[disabled]:active { transform: none; }
 
 /* Small pills keep their look but get a 44pt tall touch target. */
-.retry, .card-primary, .card-link, .card-option, .card-send, .app-card-open, .app-card-undo, .md-code-btn, .about-check, .segment button { position: relative; }
+.retry, .card-primary, .card-link, .card-option, .card-send, .app-card-open, .app-card-undo, .md-code-btn, .segment button { position: relative; }
 .retry::after, .card-primary::after, .card-link::after, .card-option::after, .card-send::after,
-.app-card-open::after, .app-card-undo::after, .md-code-btn::after, .about-check::after, .segment button::after {
+.app-card-open::after, .app-card-undo::after, .md-code-btn::after, .segment button::after {
   content: ''; position: absolute; left: 0; right: 0; top: 50%; height: max(100%, 44px); transform: translateY(-50%);
 }
 
