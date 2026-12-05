@@ -377,6 +377,7 @@ jobs:
   # only when both native builds succeeded: a single-platform build would leave the other
   # platform's binary behind the new baseline, so it advances neither the baseline nor the tag.
   # https://capgo.app/docs/live-updates/native-ota-channel-workflow/
+  # Debug builds never reach users, so they never publish a baseline or move the release tag.
   upload-native-baseline:
     name: Live update baseline after native build (Capgo)
     runs-on: ubuntu-latest
@@ -385,7 +386,8 @@ jobs:
       github.event_name != 'pull_request' &&
       needs.detect-release.outputs.target == 'native' &&
       needs.build-android.result == 'success' &&
-      needs.build-ios.result == 'success'
+      needs.build-ios.result == 'success' &&
+      (inputs.build_mode || 'release') == 'release'
     permissions:
       # Push the capgo-native-<channel> release tag.
       contents: write
