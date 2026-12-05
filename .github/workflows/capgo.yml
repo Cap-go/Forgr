@@ -4,20 +4,37 @@ name: Capgo Release
 # - web-only change -> Capgo Live Update (delta bundle) on the channel; users get it silently
 # - native change   -> Capgo Build for iOS (app + ForgrWidget extension) and Android, then the
 #                      matching bundle is uploaded to the channel as the new native baseline
-# The detect job decides: a manual target wins, then a git diff of native paths (ios/, android/,
-# capacitor.config.*, the native code of the local plugins in plugins/), then Capgo
-# `bundle releaseType`, which only compares native package metadata.
+#
+# Release marker: the tag capgo-native-<channel> (capgo-native-production) points at the commit of
+# the last successful native release. The detect job diffs <tag>..HEAD, so a failed native release
+# is retried on the next push instead of being forgotten. If the tag is missing the run fails
+# (fail closed) and explains how to create it. The detect job decides: a manual target wins, then
+# any native path changed since the tag (ios/ incl. ForgrWidget, android/, capacitor.config.*, the
+# native parts of the local plugins in plugins/) -> native, then Capgo `bundle releaseType`, which
+# only compares native package metadata.
 # Native builds sign with the credentials stored on Capgo (--use-stored-credentials) and keep the
 # IPA/APK on Capgo for 7 days (--output-upload), so every build is installable in the Capgo cloud
 # simulator (`capgo simulator start --build-job <jobId>`).
 #
-# Versions: native builds take their version from package.json (--sync-ios-version and
-# --sync-android-version), so the store binary reports exactly that version to Capgo. The channel
-# uses the metadata strategy: every bundle carries a min update version, and a device only gets a
-# bundle when its native version is at least that. Bundle names use semver build metadata
-# (<version>+build.<run>), which sorts equal to <version>, so the channel's "no downgrade under
-# native" rule still lets devices on the <version> binary receive them (a -build.<run> prerelease
-# would sort below <version> and be blocked).
+# Versions: the native version is the root package.json "version", synced into both binaries
+# (--sync-ios-version and --sync-android-version), so the store binary reports exactly that version
+# to Capgo. A native release requires that version to be strictly greater (semver) than the
+# package.json version at the release tag; otherwise the run fails before building and asks for a
+# bump. Bundle names use semver build metadata, which sorts equal to <version>:
+#   live update:     <version>+build.<run_number>
+#   native baseline: <version>+native.<run_number>.<run_attempt>
+# so the channel's "no downgrade under native" rule still lets devices on the <version> binary
+# receive them (a -build.<run> prerelease would sort below <version> and be blocked).
+#
+# Channel strategy: both upload jobs first run (idempotently)
+#   channel set <channel> <appId> --disable-auto-update metadata
+# With the metadata strategy every bundle carries a min update version and a device only gets a
+# bundle when its native version is at least that. Live updates keep the channel's current floor
+# (--auto-min-update-version) and refuse incompatible native packages (--fail-on-incompatible);
+# the native baseline sets the floor to the new native version (--min-update-version <version>).
+#
+# After both native builds succeed, upload-native-baseline uploads the baseline bundle and moves the
+# release tag to the built commit. Single-platform manual builds never advance the baseline or tag.
 
 on:
   push:
@@ -114,8 +131,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Full history so the pushed range (github.event.before..github.sha) can be diffed.
+          # Full history and tags so <release tag>..HEAD can be diffed.
           fetch-depth: 0
+          fetch-tags: true
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -124,17 +142,79 @@ jobs:
         id: decide
         env:
           CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
           RELEASE_TARGET: ${{ github.event.inputs.release_target || 'auto' }}
-          BEFORE_SHA: ${{ github.event.before }}
         run: |
+          RELEASE_TAG="capgo-native-${CAPGO_CHANNEL}"
+          if ! git check-ref-format "refs/tags/${RELEASE_TAG}"; then
+            echo "::error::Channel '${CAPGO_CHANNEL}' does not make a valid tag name (${RELEASE_TAG})."
+            exit 1
+          fi
+          # Make sure the local tag matches the remote one, even if the checkout cached an old copy.
+          git fetch --force --quiet origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" 2>/dev/null || true
+          if ! git rev-parse --quiet --verify "refs/tags/${RELEASE_TAG}^{commit}" >/dev/null; then
+            {
+              echo "::error::Release marker tag ${RELEASE_TAG} is missing."
+              echo "It must point at the commit of the last native release shipped on channel ${CAPGO_CHANNEL}."
+              echo "Without it this workflow cannot tell whether native code changed, so it refuses to release."
+              echo "Create it once at the commit the store binaries were built from, then re-run:"
+              echo "  git tag ${RELEASE_TAG} <commit-of-last-native-release>"
+              echo "  git push origin refs/tags/${RELEASE_TAG}"
+              echo "After that, each successful two-platform native release moves it automatically."
+            } >&2
+            exit 1
+          fi
+          BASE_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          echo "Last native release (${RELEASE_TAG}): ${BASE_SHA}"
+
+          # A native release ships package.json "version" in both binaries, so it must be strictly
+          # greater (semver) than the version shipped at the release tag.
+          require_version_bump() {
+            local head_version base_version
+            head_version="$(node -p "require('./package.json').version")"
+            base_version="$(git show "${BASE_SHA}:package.json" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).version))")"
+            # Exit 0 only when $1 > $2 by semver precedence (build metadata ignored).
+            if ! node -e '
+              const parse = (v) => {
+                const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(v.trim());
+                if (!m) { console.error("Not a semver version: " + v); process.exit(2); }
+                return { core: m.slice(1, 4).map(Number), pre: m[4] ? m[4].split(".") : [] };
+              };
+              const cmpId = (a, b) => {
+                const na = /^\d+$/.test(a), nb = /^\d+$/.test(b);
+                if (na && nb) return Math.sign(Number(a) - Number(b));
+                if (na !== nb) return na ? -1 : 1;
+                return a < b ? -1 : a > b ? 1 : 0;
+              };
+              const cmp = (x, y) => {
+                for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return Math.sign(x.core[i] - y.core[i]);
+                if (!x.pre.length || !y.pre.length) return Math.sign(y.pre.length - x.pre.length);
+                for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+                  if (x.pre[i] === undefined) return -1;
+                  if (y.pre[i] === undefined) return 1;
+                  const c = cmpId(x.pre[i], y.pre[i]);
+                  if (c) return c;
+                }
+                return 0;
+              };
+              process.exit(cmp(parse(process.argv[1]), parse(process.argv[2])) > 0 ? 0 : 1);
+            ' "$head_version" "$base_version"; then
+              echo "::error::Native release needs a version bump: package.json version ${head_version} must be greater than ${base_version} (the version at ${RELEASE_TAG}). Bump \"version\" in package.json and push again."
+              exit 1
+            fi
+            echo "Native version ${head_version} > ${base_version}: OK"
+          }
+
           decide() {
+            if [[ "$1" == native ]]; then
+              require_version_bump
+            fi
             echo "target=$1" >> "$GITHUB_OUTPUT"
             echo "Capgo release target: $1 ($2)"
             exit 0
           }
 
-          # 1. A manual dispatch that forces a target always wins.
+          # 1. A manual dispatch that forces a target wins (a forced native build still needs the
+          #    version bump).
           case "$RELEASE_TARGET" in
             ota) decide ota "forced from workflow_dispatch" ;;
             native) decide native "forced from workflow_dispatch" ;;
@@ -142,22 +222,14 @@ jobs:
 
           # 2. releaseType only compares native package metadata, so it cannot see edits to the
           #    native projects (including the ForgrWidget extension), the Capacitor config or the
-          #    native sources of the local plugins. Any of those in the pushed range -> native.
-          #    A manual "auto" run has no pushed range and goes straight to releaseType.
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              # New branch or force push: the previous head is unknown or gone, so the changed
-              # files cannot be listed. Building native is the safe choice.
-              decide native "previous commit ${BEFORE_SHA:-<none>} is not available to diff"
-            fi
-            NATIVE_PATHS='^(ios/|android/|capacitor\.config\.|plugins/[^/]+/(ios/|android/|Package\.swift$|[^/]+\.podspec$))'
-            CHANGED="$(git diff --name-only "$BEFORE_SHA" "$GITHUB_SHA")"
-            NATIVE_CHANGED="$(printf '%s\n' "$CHANGED" | grep -E "$NATIVE_PATHS" || true)"
-            if [[ -n "$NATIVE_CHANGED" ]]; then
-              echo "Native files changed in ${BEFORE_SHA::7}..${GITHUB_SHA::7}:"
-              printf '%s\n' "$NATIVE_CHANGED" | sed 's/^/  /'
-              decide native "native source or config changed"
-            fi
+          #    native parts of the local plugins. Any of those since the last native release -> native.
+          NATIVE_PATHS='^(ios/|android/|capacitor\.config\.|plugins/[^/]+/(ios/|android/|package\.json$))|(^|/)Package\.swift$|(^|/)[^/]+\.podspec$'
+          CHANGED="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")"
+          NATIVE_CHANGED="$(printf '%s\n' "$CHANGED" | grep -E "$NATIVE_PATHS" || true)"
+          if [[ -n "$NATIVE_CHANGED" ]]; then
+            echo "Native files changed in ${RELEASE_TAG} (${BASE_SHA::7})..${GITHUB_SHA::7}:"
+            printf '%s\n' "$NATIVE_CHANGED" | sed 's/^/  /'
+            decide native "native source or config changed since the last native release"
           fi
 
           # 3. Otherwise ask Capgo whether the native packages still match the channel.
@@ -291,10 +363,11 @@ jobs:
             --output-retention 7d \
             -a "$CAPGO_TOKEN"
 
-  # After a native release, put the same web build on the channel. This records the new native
-  # packages on the channel, so the next web-only push is detected as a live update again instead
-  # of native. Runs only when both native builds succeeded: a single-platform build would leave the
-  # other platform's binary behind the new baseline.
+  # After a native release, put the same web build on the channel and move the release tag. The
+  # bundle records the new native packages on the channel, and the tag records the new native
+  # commit, so the next web-only push is detected as a live update again instead of native. Runs
+  # only when both native builds succeeded: a single-platform build would leave the other
+  # platform's binary behind the new baseline, so it advances neither the baseline nor the tag.
   # https://capgo.app/docs/live-updates/native-ota-channel-workflow/
   upload-native-baseline:
     name: Live update baseline after native build (Capgo)
@@ -305,6 +378,9 @@ jobs:
       needs.detect-release.outputs.target == 'native' &&
       needs.build-android.result == 'success' &&
       needs.build-ios.result == 'success'
+    permissions:
+      # Push the capgo-native-<channel> release tag.
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -338,3 +414,9 @@ jobs:
             --delta \
             --min-update-version "$NATIVE_VERSION" \
             -a "$CAPGO_TOKEN"
+      - name: Move release tag to this commit
+        run: |
+          RELEASE_TAG="capgo-native-${CAPGO_CHANNEL}"
+          git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/${RELEASE_TAG}"
+          echo "${RELEASE_TAG} -> ${GITHUB_SHA}"
