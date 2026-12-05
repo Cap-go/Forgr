@@ -139,6 +139,8 @@ jobs:
     if: github.event_name != 'pull_request'
     outputs:
       target: ${{ steps.decide.outputs.target }}
+      # Commit of the release tag when detection ran, so later jobs can tell if it moved.
+      tag_sha: ${{ steps.decide.outputs.tag_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -181,6 +183,14 @@ jobs:
           # greater (semver) than the version shipped at the release tag.
           require_version_bump() {
             local head_version base_version
+            # Native binaries ask for CapacitorUpdater.defaultChannel from capacitor.config.ts, so a
+            # native release for another channel would ship binaries that follow the wrong channel.
+            local default_channel
+            default_channel="$(sed -n "s/^[[:space:]]*defaultChannel:[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" capacitor.config.ts | head -n 1)"
+            if [[ "${CAPGO_CHANNEL}" != "${default_channel}" ]]; then
+              echo "::error::Native releases must target '${default_channel}' (CapacitorUpdater.defaultChannel in capacitor.config.ts); '${CAPGO_CHANNEL}' binaries would still follow '${default_channel}'. Use a live update for this channel, or change defaultChannel first." >&2
+              exit 1
+            fi
             # A native release must descend from the last native release, or the tag could not move
             # forward after the builds. Checked here, before any build or channel change, so a
             # rejected release never touches the channel. (The tag move re-checks the live tag.)
@@ -230,7 +240,7 @@ jobs:
             if [[ "$1" == native ]]; then
               require_version_bump
             fi
-            echo "target=$1" >> "$GITHUB_OUTPUT"
+            { echo "target=$1"; echo "tag_sha=${BASE_SHA}"; } >> "$GITHUB_OUTPUT"
             echo "Capgo release target: $1 ($2)"
             exit 0
           }
@@ -294,6 +304,20 @@ jobs:
         with:
           name: dist
           path: dist
+      - name: Check the release tag has not moved since detection
+        # A re-run of a failed job reuses detect-release's old outputs (version floor, compatibility
+        # decision). If a native release moved the tag since then, those are stale: stop before the
+        # upload could replace the newer baseline. Re-run the whole workflow instead.
+        env:
+          DETECTED_TAG_SHA: ${{ needs.detect-release.outputs.tag_sha }}
+        run: |
+          RELEASE_TAG="capgo-native-${CAPGO_CHANNEL}"
+          git fetch --force --quiet origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          LIVE_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "$LIVE_SHA" != "$DETECTED_TAG_SHA" ]]; then
+            echo "::error::${RELEASE_TAG} moved from ${DETECTED_TAG_SHA::7} to ${LIVE_SHA::7} after detection (a newer native release shipped). Re-run the whole workflow, not only this job." >&2
+            exit 1
+          fi
       - name: Upload bundle
         env:
           CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
