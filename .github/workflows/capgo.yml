@@ -254,6 +254,15 @@ jobs:
             decide native "native source or config changed since the last native release"
           fi
 
+          # Capacitor runtime bumps (@capacitor/core|ios|android) only show up in package.json and
+          # bun.lock, and `bundle releaseType` only compares native plugins, so compare the resolved
+          # runtime versions with the last native release too.
+          capacitor_runtime() { git show "$1:bun.lock" 2>/dev/null | grep -oE '"@capacitor/(core|ios|android)@[^"]+"' | sort -u; }
+          if [[ "$(capacitor_runtime "$BASE_SHA")" != "$(capacitor_runtime "$GITHUB_SHA")" ]]; then
+            diff <(capacitor_runtime "$BASE_SHA") <(capacitor_runtime "$GITHUB_SHA") || true
+            decide native "Capacitor runtime changed since the last native release"
+          fi
+
           # 3. Otherwise ask Capgo whether the native packages still match the channel.
           : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
           OUTPUT="$(bunx @capgo/cli@latest bundle releaseType "$APP_ID" --channel "$CAPGO_CHANNEL" -a "$CAPGO_TOKEN" 2>/dev/null | tr -d '\r')"
@@ -462,6 +471,8 @@ jobs:
             echo "::error::${RELEASE_TAG} is at ${OLD_SHA}, which ${GITHUB_SHA} does not descend from. Not moving it backward." >&2
             exit 1
           fi
+          # Lease on the tag ref as the remote advertises it (the tag object for an annotated tag).
+          OLD_REF="$(git rev-parse "refs/tags/${RELEASE_TAG}")"
           git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
-          git push --force-with-lease="refs/tags/${RELEASE_TAG}:${OLD_SHA}" origin "refs/tags/${RELEASE_TAG}"
+          git push --force-with-lease="refs/tags/${RELEASE_TAG}:${OLD_REF}" origin "refs/tags/${RELEASE_TAG}"
           echo "${RELEASE_TAG}: ${OLD_SHA} -> ${GITHUB_SHA}"
