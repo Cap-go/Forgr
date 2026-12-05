@@ -1,0 +1,240 @@
+name: Capgo Release
+
+# Every push to main ships Forgr (app.capgo.mapp) through Capgo:
+# - web-only change -> Capgo Live Update (delta bundle) on the channel; users get it silently
+# - native change   -> Capgo Build for iOS (app + ForgrWidget extension) and Android
+# Capgo decides which one with `bundle releaseType`; either can be forced from the Actions tab.
+# Native builds sign with the credentials stored on Capgo (--use-stored-credentials) and keep the
+# IPA/APK on Capgo for 7 days (--output-upload), so every build is installable in the Capgo cloud
+# simulator (`capgo simulator start --build-job <jobId>`).
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'website/**'
+      - 'store/**'
+      - 'cloud/**'
+      - '**/*.md'
+      - 'renovate.json'
+  pull_request:
+    paths-ignore:
+      - 'website/**'
+      - 'store/**'
+      - 'cloud/**'
+      - '**/*.md'
+      - 'renovate.json'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Capgo channel
+        required: true
+        default: production
+        type: string
+      release_target:
+        description: Let Capgo decide, force live update, or force native build
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - ota
+          - native
+      native_platform:
+        description: Native platform when a native build runs
+        required: true
+        default: both
+        type: choice
+        options:
+          - android
+          - ios
+          - both
+      build_mode:
+        description: Native build mode
+        required: true
+        default: release
+        type: choice
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: read
+
+# Queue releases on main instead of cancelling them: a cancelled job does not stop
+# the Capgo cloud build it started, which then blocks the next build slot.
+concurrency:
+  group: capgo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  APP_ID: app.capgo.mapp
+  # capacitor.config.ts -> CapacitorUpdater.defaultChannel
+  CAPGO_CHANNEL: ${{ github.event.inputs.channel || 'production' }}
+  CAPGO_BUILD_MODE: ${{ github.event.inputs.build_mode || 'release' }}
+
+jobs:
+  verify:
+    name: Typecheck, test and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run test
+      - run: bun run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  detect-release:
+    name: Detect Capgo release type
+    runs-on: ubuntu-latest
+    needs: verify
+    if: github.event_name != 'pull_request'
+    outputs:
+      release_type: ${{ steps.release-type.outputs.release_type }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - name: Ask Capgo for release type
+        id: release-type
+        env:
+          CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
+        run: |
+          : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
+          OUTPUT="$(bunx @capgo/cli@latest bundle releaseType "$APP_ID" --channel "$CAPGO_CHANNEL" -a "$CAPGO_TOKEN" 2>/dev/null | tr -d '\r')"
+          echo "$OUTPUT"
+          RELEASE_TYPE="$(printf '%s\n' "$OUTPUT" | sed -n 's/^Recommendation: *//p' | tail -n 1)"
+          if [[ -z "$RELEASE_TYPE" ]]; then
+            RELEASE_TYPE="$(printf '%s\n' "$OUTPUT" | grep -xE '[[:space:]]*(OTA|native)[[:space:]]*' | tail -n 1 | tr -d '[:space:]' || true)"
+          fi
+          if [[ "$RELEASE_TYPE" != "OTA" && "$RELEASE_TYPE" != "native" ]]; then
+            echo "Unexpected release type: $RELEASE_TYPE" >&2
+            exit 1
+          fi
+          echo "release_type=$RELEASE_TYPE" >> "$GITHUB_OUTPUT"
+          echo "Capgo release type: $RELEASE_TYPE"
+
+  upload-ota:
+    name: Live update (Capgo)
+    runs-on: ubuntu-latest
+    needs: [verify, detect-release]
+    if: >
+      github.event_name != 'pull_request' &&
+      ((github.event.inputs.release_target || 'auto') == 'ota' ||
+        ((github.event.inputs.release_target || 'auto') == 'auto' && needs.detect-release.outputs.release_type == 'OTA'))
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Upload bundle
+        env:
+          CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
+        run: |
+          : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
+          BUNDLE_VERSION="$(node -p "require('./package.json').version")-build.${GITHUB_RUN_NUMBER}"
+          bunx @capgo/cli@latest bundle upload "$APP_ID" \
+            --path dist \
+            --channel "$CAPGO_CHANNEL" \
+            --bundle "$BUNDLE_VERSION" \
+            --comment "GitHub ${GITHUB_SHA::7}" \
+            --delta \
+            --fail-on-incompatible \
+            --version-exists-ok \
+            -a "$CAPGO_TOKEN"
+
+  build-android:
+    name: Capgo Build - Android
+    runs-on: ubuntu-latest
+    needs: [verify, detect-release]
+    if: >
+      github.event_name != 'pull_request' &&
+      ((github.event.inputs.release_target || 'auto') == 'native' ||
+        ((github.event.inputs.release_target || 'auto') == 'auto' && needs.detect-release.outputs.release_type == 'native')) &&
+      ((github.event.inputs.native_platform || 'both') != 'ios')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - run: bunx cap sync android
+      - name: Request Android build
+        env:
+          CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
+        run: |
+          : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
+          # Keystore and Play config come from Capgo (build credentials push).
+          # versionName follows package.json; versionCode is bumped by the CLI.
+          bunx @capgo/cli@latest build request "$APP_ID" \
+            --platform android \
+            --path . \
+            --use-stored-credentials \
+            --sync-android-version \
+            --build-mode "$CAPGO_BUILD_MODE" \
+            --ai-analytics \
+            --output-upload \
+            --output-retention 7d \
+            -a "$CAPGO_TOKEN"
+
+  build-ios:
+    name: Capgo Build - iOS
+    runs-on: ubuntu-latest
+    needs: [verify, detect-release]
+    if: >
+      github.event_name != 'pull_request' &&
+      ((github.event.inputs.release_target || 'auto') == 'native' ||
+        ((github.event.inputs.release_target || 'auto') == 'auto' && needs.detect-release.outputs.release_type == 'native')) &&
+      ((github.event.inputs.native_platform || 'both') != 'android')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - run: bunx cap sync ios
+      - name: Request iOS build (app + widget extension)
+        env:
+          CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
+        run: |
+          : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
+          # Certificate, provisioning profiles (app.capgo.mapp + app.capgo.mapp.widget) and the
+          # App Store Connect key come from Capgo (build credentials push).
+          # MARKETING_VERSION follows package.json; CURRENT_PROJECT_VERSION is bumped by the CLI.
+          bunx @capgo/cli@latest build request "$APP_ID" \
+            --platform ios \
+            --path . \
+            --use-stored-credentials \
+            --sync-ios-version \
+            --build-mode "$CAPGO_BUILD_MODE" \
+            --ios-scheme App \
+            --ios-target App \
+            --ios-distribution app_store \
+            --ai-analytics \
+            --output-upload \
+            --output-retention 7d \
+            -a "$CAPGO_TOKEN"
