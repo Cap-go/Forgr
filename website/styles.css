@@ -71,6 +71,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .kicker { color: var(--accent); font-weight: 600; font-size: var(--fs-sm); text-transform: uppercase; letter-spacing: 0.12em; margin-bottom: 0.75em; }
 .fine { color: var(--muted); font-size: var(--fs-sm); margin: var(--sp-4) 0 0; }
 .fine a { text-underline-offset: 3px; }
+.fine strong { color: var(--text); }
 
 /* Buttons */
 .btn {
