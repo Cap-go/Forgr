@@ -1,7 +1,7 @@
 import { App as CapApp } from '@capacitor/app';
 import { NativeNavigation } from '@capgo/capacitor-native-navigation';
-import { Capacitor } from '@capacitor/core';
-import { Haptics, ImpactStyle } from '@capacitor/haptics';
+import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
+import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import { InAppBrowser } from '@capgo/capacitor-inappbrowser';
@@ -56,6 +56,17 @@ function haptic(style: ImpactStyle = ImpactStyle.Light): void {
   if (Capacitor.isNativePlatform()) void Haptics.impact({ style }).catch(() => undefined);
 }
 
+/** Success or error haptic for the result of a request, not for taps. */
+function resultHaptic(type: NotificationType): void {
+  if (Capacitor.isNativePlatform()) void Haptics.notification({ type }).catch(() => undefined);
+}
+
+/** The switcher is always dark, so its status bar needs light icons in light mode too. */
+function statusBarOnDark(dark: boolean): void {
+  if (!Capacitor.isNativePlatform()) return;
+  void SystemBars.setStyle({ style: dark ? SystemBarsStyle.Dark : SystemBarsStyle.Default }).catch(() => undefined);
+}
+
 export class Shell {
   private home = h('main', { class: 'home' });
   private stage = h('section', { class: 'stage hidden' });
@@ -65,7 +76,8 @@ export class Shell {
   private sheet = h('cap-sheet-content', { class: 'chat-sheet' });
   private bubble = h('button', { class: 'bubble hidden', 'aria-label': 'Open Forgr chat' }, icon('sparkles'));
   private modalLayer = h('div', { class: 'modal-layer hidden' });
-  private toastEl = h('div', { class: 'toast hidden' });
+  private toastEl = h('div', { class: 'toast hidden', role: 'status', 'aria-live': 'polite' });
+  private toastTimer = 0;
 
   private currentAppId: string | null = null;
   private editing = false;
@@ -191,10 +203,14 @@ export class Shell {
       });
       void CapApp.addListener('appUrlOpen', ({ url }) => this.handleLink(url));
       void CapApp.getLaunchUrl().then((launch) => launch?.url && this.handleLink(launch.url)).catch(() => undefined);
+      // Android back: close the top layer first; at the root, leave like any app.
       void CapApp.addListener('backButton', () => {
-        if (!this.switcher.classList.contains('hidden')) this.closeSwitcher();
+        if (document.body.classList.contains('onboarding-open')) return;
+        if (!this.modalLayer.classList.contains('hidden')) (this.modalLayer.querySelector('cap-sheet') as CapSheet | null)?.dismiss();
+        else if (!this.switcher.classList.contains('hidden')) this.closeSwitcher();
         else if (this.sheetOpen) this.collapseSheet();
         else if (this.currentAppId) this.openSwitcher();
+        else void CapApp.minimizeApp().catch(() => undefined);
       });
     }
 
@@ -271,7 +287,6 @@ export class Shell {
     });
     el.addEventListener('click', () => {
       if (longPressed) return;
-      haptic();
       void this.openApp(app.id);
     });
     return el;
@@ -473,6 +488,7 @@ export class Shell {
     this.stage.classList.add('shrunk');
     this.sheet.classList.add('behind');
     this.bubble.classList.add('behind');
+    statusBarOnDark(true);
     this.syncNativeNavigation();
   }
 
@@ -483,6 +499,7 @@ export class Shell {
     this.stage.classList.remove('shrunk');
     this.sheet.classList.remove('behind');
     this.bubble.classList.remove('behind');
+    statusBarOnDark(false);
     this.syncNativeNavigation();
   }
 
@@ -595,7 +612,6 @@ export class Shell {
     });
     this.bubble.addEventListener('click', () => {
       if (dragging) { dragging = false; return; }
-      haptic();
       this.openChat(this.currentAppId);
     });
   }
@@ -740,7 +756,10 @@ export class Shell {
       return;
     }
     for (const m of this.conversation.messages) {
-      this.messagesEl.append(m.card ? this.appCard(m.card) : this.bubbleFor(m.role, m.content));
+      const el = m.card ? this.appCard(m.card) : this.bubbleFor(m.role, m.content);
+      // Only new messages slide in; reopening a chat shows history instantly.
+      el.classList.add('restored');
+      this.messagesEl.append(el);
     }
     this.scrollMessages();
   }
@@ -754,7 +773,6 @@ export class Shell {
     const sub = card.kind === 'created' ? `New tool · version ${card.version}` : `Updated · version ${card.version}`;
     const open = h('button', { class: 'app-card-open' }, 'Open');
     open.addEventListener('click', async () => {
-      haptic();
       if (this.currentAppId !== app.id) await this.openApp(app.id);
       this.editing = true;
       this.collapseSheet();
@@ -845,7 +863,7 @@ export class Shell {
   private offerSecureSave(text: string, suggestedName: string, value: string): void {
     this.input.blur();
     this.showModal((close) => {
-      const name = h('input', { class: 'card-input', value: suggestedName, autocapitalize: 'characters', spellcheck: 'false' });
+      const name = h('input', { class: 'card-input', value: suggestedName, autocapitalize: 'characters', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'done' });
       return [
         h('h2', {}, 'This looks like a secret'),
         h('p', { class: 'muted' }, 'Keys and passwords should not go in the chat. Save it securely and your tools can use it without the AI ever seeing it.'),
@@ -1064,7 +1082,7 @@ export class Shell {
         this.messagesEl.insertBefore(h('div', { class: 'error-block' },
           h('p', {}, 'ChatGPT finished without replying. This was reported so we can fix it.'),
           h('button', { class: 'retry', onclick: () => { if (!this.running) void this.run(text, true, fromLink); } }, icon('undo'), 'Try again')), status);
-        haptic(ImpactStyle.Medium);
+        resultHaptic(NotificationType.Error);
         return;
       }
       conversation.messages.push({ role: 'assistant', content: answer || 'Done.' });
@@ -1079,7 +1097,7 @@ export class Shell {
         conversation.messages.push({ role: 'assistant', content: `${kind === 'created' ? 'Created' : 'Updated'} tool "${app.name}" (version ${app.version}).`, card });
         this.messagesEl.insertBefore(this.appCard(card), status);
       }
-      haptic(ImpactStyle.Medium);
+      resultHaptic(NotificationType.Success);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       outcome = message === 'Stopped' ? 'stopped' : 'error';
@@ -1092,6 +1110,7 @@ export class Shell {
         this.messagesEl.insertBefore(h('div', { class: 'error-block' },
           h('p', {}, friendlyError(message)),
           h('button', { class: 'retry', onclick: () => { if (!this.running) void this.run(text, true, fromLink); } }, icon('undo'), 'Try again')), status);
+        resultHaptic(NotificationType.Error);
       }
     } finally {
       reply.classList.remove('streaming');
@@ -1437,9 +1456,11 @@ export class Shell {
   }
 
   private toast(text: string): void {
+    // A new toast replaces the old one and gets its full time on screen.
+    window.clearTimeout(this.toastTimer);
     this.toastEl.textContent = text;
     this.toastEl.classList.remove('hidden');
-    window.setTimeout(() => this.toastEl.classList.add('hidden'), 2200);
+    this.toastTimer = window.setTimeout(() => this.toastEl.classList.add('hidden'), 2200);
   }
 }
 
