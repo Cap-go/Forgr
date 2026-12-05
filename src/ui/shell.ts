@@ -197,10 +197,6 @@ export class Shell {
       window.setInterval(() => {
         if (document.visibilityState === 'visible') void this.openFromWidget();
       }, 1500);
-      // A live update finished downloading: offer to restart into it now.
-      void CapacitorUpdater.addListener('downloadComplete', ({ bundle }) => {
-        this.showUpdateReady(bundle.id, bundle.version);
-      });
       void CapacitorUpdater.notifyAppReady().catch(() => undefined);
       void LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
         const appId = (event.notification.extra as { appId?: string } | undefined)?.appId;
@@ -1283,8 +1279,6 @@ export class Shell {
           version.textContent = builtin ? `Forgr ${c.native}` : `Forgr ${c.native} · ${c.bundle.version}`;
         }).catch(() => undefined);
       }
-      const checkBtn = h('button', { class: 'about-check' }, 'Check for updates');
-      checkBtn.addEventListener('click', () => void this.checkForUpdate(checkBtn));
       const open = (url: string) => {
         if (Capacitor.isNativePlatform()) void InAppBrowser.open({ url });
         else window.open(url, '_blank', 'noopener');
@@ -1346,8 +1340,7 @@ export class Shell {
           h('p', { class: 'about-author' }, 'Made by ',
             h('a', { href: AUTHOR_URL, onclick: (e: Event) => { e.preventDefault(); openInSafari(AUTHOR_URL); } }, 'Martin Donadieu')),
           h('p', { class: 'about-note' }, 'Built with Capacitor and Capgo.'),
-          h('button', { class: 'capgo-pill', onclick: () => openInSafari(CAPGO_URL) }, capgoLogo(), 'By Capgo'),
-          checkBtn),
+          h('button', { class: 'capgo-pill', onclick: () => openInSafari(CAPGO_URL) }, capgoLogo(), 'By Capgo')),
       ];
     });
   }
@@ -1426,45 +1419,6 @@ export class Shell {
       if (!opened && !queued && connect && !session.signedIn) this.showSignIn();
     });
     this.syncNativeNavigation();
-  }
-
-  /** Asks Capgo for the channel's bundle now and installs it (delta when possible). */
-  private async checkForUpdate(button: HTMLElement): Promise<void> {
-    if (!Capacitor.isNativePlatform()) return;
-    button.setAttribute('disabled', '');
-    button.textContent = 'Checking…';
-    try {
-      const [current, latest] = await Promise.all([CapacitorUpdater.current(), CapacitorUpdater.getLatest()]);
-      const info = latest as typeof latest & { url?: string; manifest?: unknown[] };
-      if (info.error || !info.url || !info.version || info.version === current.bundle.version) {
-        this.toast(info.error && info.error !== 'no_new_version_available' ? info.error : `Up to date (${current.bundle.id === 'builtin' ? current.native : current.bundle.version})`);
-        return;
-      }
-      button.textContent = `Downloading ${info.version}…`;
-      const bundle = await CapacitorUpdater.download({
-        url: info.url,
-        version: info.version,
-        checksum: info.checksum,
-        sessionKey: info.sessionKey,
-        ...(info.manifest ? { manifest: info.manifest as never } : {}),
-      });
-      await CapacitorUpdater.set({ id: bundle.id });
-    } catch (error) {
-      this.toast(error instanceof Error ? error.message : String(error));
-    } finally {
-      button.removeAttribute('disabled');
-      button.textContent = 'Check for updates';
-    }
-  }
-
-  private showUpdateReady(id: string, version: string): void {
-    if (this.running) return;
-    this.showModal((close) => [
-      h('h2', {}, 'Update ready'),
-      h('p', { class: 'muted' }, `Forgr ${version} is downloaded. Restart now to use it; your tools and chats stay.`),
-      h('button', { class: 'btn mono', onclick: () => { close(); void CapacitorUpdater.set({ id }); } }, 'Restart now'),
-      h('button', { class: 'btn plain', onclick: close }, 'Later'),
-    ]);
   }
 
   private toast(text: string): void {
