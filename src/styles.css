@@ -847,3 +847,7 @@ h5.md-h, h6.md-h { font-size: calc(15rem / 17); color: var(--secondary); }
   .app-card-open:active, .avatar:active, .bubble:active, .capgo-pill:active, .switch-btn:active, .btn:active { transform: none; }
   .messages > .restored { animation: none !important; }
 }
+
+/* Navigation bars stop growing at large accessibility sizes, like UIKit bars;
+   the content below keeps scaling. */
+.modal-nav h2, .modal-nav .text-btn, .sheet-title, .sheet-head .chip { font-size: min(calc(17rem / 17), 23px); }
