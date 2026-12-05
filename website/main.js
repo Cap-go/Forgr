@@ -6,9 +6,8 @@
 
   // Fall back to the gradient frame if the demo video is missing or fails.
   video.addEventListener('error', hide, true);
-  const source = video.currentSrc || video.src;
-  if (video.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) hide();
-  fetch(source, { method: 'HEAD' }).then((r) => { if (!r.ok) hide(); }).catch(hide);
+  // A failed src fires 'error' on the element itself, so no extra HEAD request is needed.
+  if (video.networkState === HTMLMediaElement.NETWORK_NO_SOURCE || video.error) hide();
 
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
     video.removeAttribute('autoplay');
