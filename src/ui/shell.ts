@@ -76,7 +76,12 @@ export class Shell {
   private sheet = h('cap-sheet-content', { class: 'chat-sheet' });
   private bubble = h('button', { class: 'bubble hidden', 'aria-label': 'Open Forgr chat' }, icon('sparkles'));
   private modalLayer = h('div', { class: 'modal-layer hidden' });
-  private toastEl = h('div', { class: 'toast hidden', role: 'status', 'aria-live': 'polite' });
+  private toastEl = h('div', { class: 'toast off', role: 'status', 'aria-live': 'polite' });
+  private pendingPresent = 0;
+  private composerObserver = new ResizeObserver(([entry]) => {
+    // The home grid keeps clear of the fixed composer, whose height grows with the text size.
+    this.home.style.setProperty('--composer-h', `${entry.target.getBoundingClientRect().height}px`);
+  });
   private toastTimer = 0;
 
   private currentAppId: string | null = null;
@@ -206,7 +211,7 @@ export class Shell {
       // Android back: close the top layer first; at the root, leave like any app.
       void CapApp.addListener('backButton', () => {
         if (document.body.classList.contains('onboarding-open')) return;
-        if (!this.modalLayer.classList.contains('hidden')) (this.modalLayer.querySelector('cap-sheet') as CapSheet | null)?.dismiss();
+        if (!this.modalLayer.classList.contains('hidden')) this.closeTopModal();
         else if (!this.switcher.classList.contains('hidden')) this.closeSwitcher();
         else if (this.sheetOpen) this.collapseSheet();
         else if (this.currentAppId) this.openSwitcher();
@@ -262,6 +267,9 @@ export class Shell {
         h('button', { class: 'composer-pill', onclick: () => this.openChat(null) },
           icon('sparkles'), h('span', {}, 'Describe a new tool'))),
     );
+    this.composerObserver.disconnect();
+    const composer = this.home.querySelector('.composer-bar');
+    if (composer) this.composerObserver.observe(composer);
   }
 
   private appIcon(app: MiniAppMeta): HTMLElement {
@@ -1134,6 +1142,7 @@ export class Shell {
    * safe areas and keyboard handled by the library.
    */
   private showModal(build: (close: () => void) => Array<Node | null>, variant: 'sheet' | 'action' = 'sheet'): void {
+    cancelAnimationFrame(this.pendingPresent);
     this.modalLayer.replaceChildren();
     const sheet = document.createElement('cap-sheet') as CapSheet;
     sheet.setAttribute('content-placement', 'bottom');
@@ -1168,7 +1177,10 @@ export class Shell {
     this.modalLayer.append(sheet);
     this.modalLayer.classList.remove('hidden');
     this.syncNativeNavigation();
-    requestAnimationFrame(() => sheet.present());
+    this.pendingPresent = requestAnimationFrame(() => {
+      this.pendingPresent = 0;
+      sheet.present();
+    });
   }
 
   /** Asks once before anything goes to the AI (App Review 5.1.2(i)). Resolves true when allowed. */
@@ -1459,8 +1471,25 @@ export class Shell {
     // A new toast replaces the old one and gets its full time on screen.
     window.clearTimeout(this.toastTimer);
     this.toastEl.textContent = text;
-    this.toastEl.classList.remove('hidden');
-    this.toastTimer = window.setTimeout(() => this.toastEl.classList.add('hidden'), 2200);
+    this.toastEl.classList.remove('off');
+    this.toastTimer = window.setTimeout(() => {
+      this.toastEl.classList.add('off');
+      // Clear after the fade so a stale message is not left for screen readers.
+      this.toastTimer = window.setTimeout(() => { this.toastEl.textContent = ''; }, 300);
+    }, 2200);
+  }
+
+  /** Android back on a modal: cancel it if it has not been presented yet, else dismiss it. */
+  private closeTopModal(): void {
+    if (this.pendingPresent) {
+      cancelAnimationFrame(this.pendingPresent);
+      this.pendingPresent = 0;
+      this.modalLayer.replaceChildren();
+      this.modalLayer.classList.add('hidden');
+      this.syncNativeNavigation();
+      return;
+    }
+    (this.modalLayer.querySelector('cap-sheet') as CapSheet | null)?.dismiss();
   }
 }
 

@@ -160,6 +160,8 @@ export function showOnboarding(root: HTMLElement): Promise<boolean> {
           h('p', { class: 'onb-body' }, slide.body),
           ...actions),
       );
+      // Each slide starts at the top, even if the last one was scrolled at large text sizes.
+      layer.scrollTop = 0;
     };
 
     render();
