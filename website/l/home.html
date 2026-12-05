@@ -2,21 +2,25 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Open in Forgr</title>
   <meta name="robots" content="noindex">
   <link rel="icon" href="/assets/favicon-48.png" type="image/png">
   <style>
     :root { color-scheme: light dark; --bg: #f2f2f7; --card: #fff; --label: #000; --sec: rgba(60,60,67,.6); --btn: #000; --on: #fff; }
     @media (prefers-color-scheme: dark) { :root { --bg: #000; --card: #1c1c1e; --label: #fff; --sec: rgba(235,235,245,.6); --btn: #fff; --on: #000; } }
-    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: var(--bg); color: var(--label); font: 17px -apple-system, system-ui, sans-serif; padding: 24px; box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
+    html { -webkit-tap-highlight-color: transparent; }
+    body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; background: var(--bg); color: var(--label); font: 17px -apple-system, system-ui, sans-serif; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); box-sizing: border-box; }
     .card { background: var(--card); border-radius: 22px; padding: 28px 24px; max-width: 400px; width: 100%; text-align: center; }
-    img { width: 64px; height: 64px; border-radius: 15px; }
+    img { display: block; margin: 0 auto; width: 64px; height: 64px; border-radius: 22%; }
     h1 { font-size: 22px; margin: 14px 0 6px; }
     p { color: var(--sec); line-height: 1.4; margin: 0 0 18px; }
     blockquote { margin: 0 0 20px; padding: 12px 14px; border-radius: 12px; background: var(--bg); text-align: left; font-size: 15px; overflow-wrap: anywhere; }
-    a.btn { display: block; padding: 15px; border-radius: 14px; background: var(--btn); color: var(--on); text-decoration: none; font-weight: 600; margin-bottom: 10px; }
-    a.plain { color: var(--sec); font-size: 15px; }
+    a.btn { display: block; padding: 16px; border-radius: 14px; background: var(--btn); color: var(--on); text-decoration: none; font-weight: 600; margin-bottom: 8px; touch-action: manipulation; transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1); }
+    a.btn:active { transform: scale(0.97); }
+    a.plain { display: inline-flex; align-items: center; min-height: 44px; color: var(--sec); font-size: 15px; touch-action: manipulation; }
+    @media (prefers-reduced-motion: reduce) { a.btn { transition: none; } }
   </style>
   <script
     defer
