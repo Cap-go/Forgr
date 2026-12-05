@@ -150,15 +150,16 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   position: relative; width: 220px; aspect-ratio: 9 / 19; border-radius: 38px; padding: 10px;
   background: #161616; box-shadow: 0 0 0 2px #2E2E2E;
 }
-.mini-app { height: 100%; border-radius: 29px; background: #FFFFFF; padding: 44px 16px 16px; display: grid; align-content: start; gap: 10px; animation: dim 5s ease-in-out infinite; }
+.mini-app { height: 100%; border-radius: 29px; background: #FFFFFF; padding: 44px 16px 16px; display: grid; align-content: start; gap: var(--sp-3); position: relative; }
+/* Dims the app while the switcher is open. Opacity on an overlay stays on the compositor; the old filter: blur() animation repainted every frame. */
+.mini-app::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: rgba(0, 0, 0, 0.45); opacity: 0; animation: dim 5s ease-in-out infinite; }
 .mini-bar { height: 22px; width: 60%; border-radius: 8px; background: var(--accent); margin-bottom: 8px; }
 .mini-row { height: 40px; border-radius: 12px; background: #EDEDED; }
 .mini-row.short { width: 70%; }
 .fingers { position: absolute; inset: 0; pointer-events: none; }
 .f {
   position: absolute; left: 50%; top: 45%; width: 34px; height: 34px; margin: -17px 0 0 -17px; border-radius: 50%;
-  background: #FF5A1F;
-  
+  background: var(--accent);
   opacity: 0;
 }
 .f1 { --x: 0px; --y: -70px; animation: pinch 5s ease-in-out infinite; }
@@ -170,7 +171,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   font-size: 0.72rem; white-space: nowrap; opacity: 0; animation: sw 5s ease-in-out infinite;
 }
 .switcher span { padding: 6px 9px; border-radius: 999px; }
-.switcher .on { background: var(--accent); }
+.switcher .on { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
 @keyframes pinch {
   0% { opacity: 0; transform: translate(var(--x), var(--y)) scale(0.8); }
@@ -184,9 +185,9 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
   100% { opacity: 0; transform: none; }
 }
 @keyframes dim {
-  0%, 45% { filter: none; }
-  55%, 90% { filter: brightness(0.6) blur(1px); }
-  100% { filter: none; }
+  0%, 45% { opacity: 0; }
+  55%, 90% { opacity: 1; }
+  100% { opacity: 0; }
 }
 
 /* Features */
@@ -199,14 +200,8 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .apps li { display: grid; justify-items: center; gap: var(--sp-2); font-size: var(--fs-sm); color: var(--muted); }
 .app-ico {
   display: grid; place-items: center; width: 64px; height: 64px; border-radius: 18px; font-size: 1.9rem;
-  background: var(--c1);
-  
-  animation: float 6s ease-in-out infinite;
+  background: var(--c1); flex-shrink: 0;
 }
-.apps li:nth-child(2n) .app-ico { animation-delay: -1.5s; }
-.apps li:nth-child(3n) .app-ico { animation-delay: -3s; }
-.apps li:nth-child(4n) .app-ico { animation-delay: -4.5s; }
-@keyframes float { 0%, 100% { transform: translateY(0) rotate(0); } 50% { transform: translateY(-8px) rotate(-2deg); } }
 
 /* Beta */
 .beta { text-align: center; padding: var(--sp-7) var(--sp-5); }
@@ -220,7 +215,7 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .faq summary { cursor: pointer; list-style: none; padding: var(--sp-4) var(--sp-7) var(--sp-4) var(--sp-5); min-height: 56px; display: flex; align-items: center; font-weight: 600; position: relative; border-radius: 16px; transition: background-color var(--dur-fast) ease; }
 .faq summary:active { background: #1C1C1C; }
 .faq summary::-webkit-details-marker { display: none; }
-.faq summary::after { content: "+"; position: absolute; right: var(--sp-5); top: 50%; translate: 0 -50%; font-size: 1.4rem; color: var(--accent); transition: rotate 0.2s; }
+.faq summary::after { content: "+"; position: absolute; right: var(--sp-5); top: 50%; translate: 0 -50%; font-size: 1.4rem; color: var(--accent); transition: rotate var(--dur-base) var(--ease-out); }
 .faq details[open] summary::after { rotate: 45deg; }
 .faq details p { padding: 0 var(--sp-5) var(--sp-5); margin: 0; color: var(--muted); max-width: 65ch; }
 
@@ -264,7 +259,9 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
+  /* Show the switcher's open state as a still frame. */
   .switcher { opacity: 1; }
+  .mini-app::after { opacity: 1; }
   .f { opacity: 1; }
   .f1 { transform: translate(var(--x), var(--y)); }
   .f2 { transform: translate(var(--x), var(--y)); }
