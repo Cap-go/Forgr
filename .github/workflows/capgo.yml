@@ -181,6 +181,13 @@ jobs:
           # greater (semver) than the version shipped at the release tag.
           require_version_bump() {
             local head_version base_version
+            # A native release must descend from the last native release, or the tag could not move
+            # forward after the builds. Checked here, before any build or channel change, so a
+            # rejected release never touches the channel. (The tag move re-checks the live tag.)
+            if ! git merge-base --is-ancestor "${BASE_SHA}" "${GITHUB_SHA}"; then
+              echo "::error::Native release from ${GITHUB_SHA::7}, which does not descend from ${RELEASE_TAG} (${BASE_SHA::7}). Release native builds from a commit that contains the last native release (e.g. main)." >&2
+              exit 1
+            fi
             head_version="$(node -p "require('./package.json').version")"
             if ! [[ "$head_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
               echo "::error::package.json version '${head_version}' must be MAJOR.MINOR.PATCH (it is the native app version)" >&2
