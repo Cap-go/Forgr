@@ -9,27 +9,6 @@
   <meta name="color-scheme" content="dark">
   <link rel="icon" href="assets/icon.png" type="image/png">
   <link rel="stylesheet" href="styles.css">
-  <style>
-    .doc { max-width: 820px; }
-    .doc h1 { font-size: clamp(2rem, 5vw, 3rem); letter-spacing: -0.03em; margin: 0 0 12px; }
-    .doc h2 { font-size: 1.5rem; margin: 48px 0 12px; letter-spacing: -0.02em; }
-    .doc p, .doc li { color: var(--muted); line-height: 1.6; }
-    .doc code { font: 0.92em ui-monospace, SFMono-Regular, Menlo, monospace; background: rgba(245, 243, 255, 0.07); padding: 2px 6px; border-radius: 6px; color: var(--text); }
-    .doc pre { background: rgba(245, 243, 255, 0.05); border: 1px solid var(--line); border-radius: 14px; padding: 16px; overflow-x: auto; }
-    .doc pre code { background: none; padding: 0; white-space: pre; }
-    .table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.95rem; }
-    .table th, .table td { text-align: left; padding: 12px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
-    .table th { color: var(--text); font-weight: 600; }
-    .table td { color: var(--muted); }
-    .builder { display: grid; gap: 12px; margin-top: 16px; }
-    .builder label[hidden] { display: none; }
-    .builder label { display: grid; gap: 6px; color: var(--text); font-weight: 600; font-size: 0.95rem; }
-    .builder select, .builder input, .builder textarea { font: inherit; color: var(--text); background: rgba(245, 243, 255, 0.05); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
-    .builder textarea { min-height: 90px; resize: vertical; }
-    .out { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
-    .out code { flex: 1; min-width: 0; overflow-wrap: anywhere; padding: 12px; border-radius: 12px; }
-    .note { border-left: 3px solid var(--line); padding: 4px 0 4px 14px; }
-  </style>
   <script
     defer
     data-website-id="dfid_9xoDHNldXTa5c00l127hF"
@@ -38,6 +17,8 @@
   ></script>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
+
   <header class="nav">
     <div class="wrap nav-in">
       <a class="brand" href="/" aria-label="Forgr home">
@@ -55,11 +36,11 @@
   </header>
 
   <main id="main" class="section">
-    <div class="doc">
+    <div class="wrap doc">
       <h1>Delete your Forgr data</h1>
       <p>Forgr has no account. Most data never leaves your phone, and you can remove all of it yourself.</p>
       <h2>On your phone</h2>
-      <ul>
+      <ul class="list">
         <li><strong>One tool:</strong> touch and hold it on the home screen, then tap Delete. The tool, its chat and its files are removed.</li>
         <li><strong>Everything:</strong> uninstall Forgr. Tools, chats, files, saved keys and your ChatGPT sign in are all removed from the phone.</li>
         <li><strong>ChatGPT sign in:</strong> open your profile in Forgr and tap Sign Out.</li>
@@ -84,24 +65,5 @@
     </div>
   </footer>
 
-  <script>
-    const base = 'https://forgr.ee/l/';
-    const $ = (id) => document.getElementById(id);
-    const fields = { build: ['prompt', 'name'], open: ['tool'], edit: ['tool', 'prompt'], join: ['code'] };
-    function update() {
-      const action = $('action').value;
-      for (const f of ['prompt', 'name', 'tool', 'code']) $('f-' + f).hidden = !fields[action].includes(f);
-      const params = new URLSearchParams();
-      for (const f of fields[action]) if ($(f).value.trim()) params.set(f, $(f).value.trim());
-      $('result').textContent = base + action + (params.toString() ? '?' + params.toString().replace(/\+/g, '%20') : '');
-    }
-    $('builder').addEventListener('input', update);
-    $('copy').addEventListener('click', async () => {
-      await navigator.clipboard.writeText($('result').textContent);
-      $('copy').textContent = 'Copied';
-      setTimeout(() => ($('copy').textContent = 'Copy'), 1500);
-    });
-    update();
-  </script>
 </body>
 </html>
