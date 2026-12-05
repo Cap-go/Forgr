@@ -40,19 +40,27 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - 'website/**'
-      - 'store/**'
-      - 'cloud/**'
-      - '**/*.md'
-      - 'renovate.json'
+    # Later patterns win: Markdown is skipped except under src/, where
+    # src/skills/*.md is bundled into the app and must ship.
+    paths:
+      - '**'
+      - '!website/**'
+      - '!store/**'
+      - '!cloud/**'
+      - '!**/*.md'
+      - 'src/**/*.md'
+      - '!renovate.json'
   pull_request:
-    paths-ignore:
-      - 'website/**'
-      - 'store/**'
-      - 'cloud/**'
-      - '**/*.md'
-      - 'renovate.json'
+    # Later patterns win: Markdown is skipped except under src/, where
+    # src/skills/*.md is bundled into the app and must ship.
+    paths:
+      - '**'
+      - '!website/**'
+      - '!store/**'
+      - '!cloud/**'
+      - '!**/*.md'
+      - 'src/**/*.md'
+      - '!renovate.json'
   workflow_dispatch:
     inputs:
       channel:
