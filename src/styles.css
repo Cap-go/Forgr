@@ -598,7 +598,6 @@ button.row:active { background: var(--highlight); }
     animation: fade var(--dur-base) ease-out !important;
   }
   .toast { animation: none !important; }
-  .stage.shrunk { transform: none; }
   /* Spinners show that work is running: keep them turning. */
   .dots { animation: spin 0.8s steps(8) infinite !important; }
   .bubble.busy::after { animation: spin 0.9s linear infinite !important; }
