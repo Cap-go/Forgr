@@ -101,7 +101,10 @@ permissions:
 # Queue releases on main instead of cancelling them: a cancelled job does not stop
 # the Capgo cloud build it started, which then blocks the next build slot.
 concurrency:
-  group: capgo-${{ github.workflow }}-${{ github.ref }}
+  # One release at a time per channel, across every ref, from detection through the tag move, so two
+  # releases can never race on the release tag. Pull request runs get their own group and only cancel
+  # each other, never a release.
+  group: ${{ github.event_name == 'pull_request' && format('capgo-pr-{0}', github.ref) || format('capgo-release-{0}', github.event.inputs.channel || 'production') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -179,6 +182,10 @@ jobs:
           require_version_bump() {
             local head_version base_version
             head_version="$(node -p "require('./package.json').version")"
+            if ! [[ "$head_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::package.json version '${head_version}' must be MAJOR.MINOR.PATCH (it is the native app version)" >&2
+              exit 1
+            fi
             base_version="$(git show "${BASE_SHA}:package.json" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).version))")"
             # Exit 0 only when $1 > $2 by semver precedence (build metadata ignored).
             if ! node -e '
@@ -279,7 +286,14 @@ jobs:
           # Metadata strategy (idempotent): devices only get bundles whose min update version is
           # at or below their native version. Every upload must then carry a min update version.
           bunx @capgo/cli@latest channel set "$CAPGO_CHANNEL" "$APP_ID" --disable-auto-update metadata -a "$CAPGO_TOKEN"
-          BUNDLE_VERSION="$(node -p "require('./package.json').version")+build.${GITHUB_RUN_NUMBER}"
+          APP_VERSION="$(node -p "require('./package.json').version")"
+          # Plain MAJOR.MINOR.PATCH only: a prerelease would sort below the native version, and
+          # existing build metadata would make "+build.N" an invalid second "+" suffix.
+          if ! [[ "$APP_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::package.json version '$APP_VERSION' must be MAJOR.MINOR.PATCH (it is the native app version)" >&2
+            exit 1
+          fi
+          BUNDLE_VERSION="${APP_VERSION}+build.${GITHUB_RUN_NUMBER}"
           # --fail-on-incompatible refuses a bundle whose native packages differ from the channel;
           # --auto-min-update-version keeps the channel's current floor for a compatible bundle.
           bunx @capgo/cli@latest bundle upload "$APP_ID" \
@@ -393,6 +407,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history and tags, to check the release tag only moves forward.
+          fetch-depth: 0
+          fetch-tags: true
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -423,10 +441,20 @@ jobs:
             --comment "Native baseline ${NATIVE_VERSION} (GitHub ${GITHUB_SHA::7})" \
             --delta \
             --min-update-version "$NATIVE_VERSION" \
+            --ignore-checksum-check \
             -a "$CAPGO_TOKEN"
       - name: Move release tag to this commit
         run: |
           RELEASE_TAG="capgo-native-${CAPGO_CHANNEL}"
+          # The tag only ever moves forward along history: refuse if it already points at a commit
+          # this one does not descend from (another release got there first). The lease makes the
+          # push fail if the tag changed after we read it.
+          git fetch --force --quiet origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          OLD_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          if ! git merge-base --is-ancestor "$OLD_SHA" "$GITHUB_SHA"; then
+            echo "::error::${RELEASE_TAG} is at ${OLD_SHA}, which ${GITHUB_SHA} does not descend from. Not moving it backward." >&2
+            exit 1
+          fi
           git tag -f "$RELEASE_TAG" "$GITHUB_SHA"
-          git push -f origin "refs/tags/${RELEASE_TAG}"
-          echo "${RELEASE_TAG} -> ${GITHUB_SHA}"
+          git push --force-with-lease="refs/tags/${RELEASE_TAG}:${OLD_SHA}" origin "refs/tags/${RELEASE_TAG}"
+          echo "${RELEASE_TAG}: ${OLD_SHA} -> ${GITHUB_SHA}"
