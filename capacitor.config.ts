@@ -4,7 +4,16 @@ const config: CapacitorConfig = {
   appId: 'app.capgo.mapp',
   appName: 'Forgr',
   webDir: 'dist',
-  backgroundColor: '#0d0a1f',
+  // No fixed backgroundColor: iOS then uses systemBackground (white or black,
+  // like the launch screen) and MainActivity paints Android's WebView to match
+  // the theme, so launch and rotation never flash the old purple.
+  ios: {
+    // Long-pressing a link opens our own actions, not a Safari preview.
+    allowsLinkPreview: false,
+    // The shell is a fixed layout: only its inner panes scroll, so the page
+    // itself must never rubber-band.
+    scrollEnabled: false,
+  },
   server: {
     androidScheme: 'https',
   },
