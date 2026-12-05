@@ -1,4 +1,20 @@
-import { describe, expect, test } from 'bun:test';
+import { beforeAll, describe, expect, test } from 'bun:test';
+
+// Consent lives in localStorage. Bun has no global localStorage, so give this
+// file its own in-memory one instead of relying on another test file's shim.
+beforeAll(() => {
+  if (!('localStorage' in globalThis)) {
+    const store = new Map<string, string>();
+    (globalThis as unknown as { localStorage: Storage }).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+      clear: () => store.clear(),
+      key: () => null,
+      length: 0,
+    } as Storage;
+  }
+});
 
 /** Builds an SSE body like the ChatGPT plan endpoint: final output list empty. */
 function sse(events: unknown[]): string {
