@@ -36,19 +36,27 @@ name: Capgo Release
 # Live updates use the release tag's native version as their floor (--min-update-version), not the
 # channel's current floor, so a bundle uploaded by hand with a lower floor cannot lower it for later updates.
 #
-# Native signing uses the GitHub secrets below (never --use-stored-credentials). Release builds require
+# Signing and store credentials (iOS certificate, provisioning profiles for app.capgo.mapp and
+# app.capgo.mapp.widget, App Store Connect API key; Android keystore and Play service account) are stored on
+# Capgo for app.capgo.mapp (`build credentials push`). `build request` uses them automatically when no
+# signing credential is given by flag or env var, so the build jobs pass none (no --use-stored-credentials
+# either, and no signing secret in the build env: a single one switches the CLI to local credentials only).
+# The only GitHub secret needed is CAPGO_TOKEN. Release builds need the store keys among the stored ones:
 # PLAY_CONFIG_JSON (Play production upload) and APPLE_KEY_ID/APPLE_ISSUER_ID/APPLE_KEY_CONTENT (App Store
-# Connect upload): the baseline and tag move raise the live update floor, so the new binary must reach users
-# through both stores. detect-release checks the store credentials of both platforms before either build
-# starts, so one store can never receive a release whose other platform cannot ship. Debug builds skip the
-# store upload. Release iOS builds are also submitted to App Store review and released automatically after
-# approval. Every `build request` passes
+# Connect upload), because the baseline and tag move raise the live update floor, so the new binary must
+# reach users through both stores. detect-release checks the stored keys of both platforms before either
+# build starts, so one store can never receive a release whose other platform cannot ship. Release Android
+# builds go to the Play production track as completed; release iOS builds are submitted to App Store review
+# and released automatically after approval. Every `build request` passes
 # --output-upload --output-retention 7d: the finished build is kept on Capgo for 7 days and can be
 # installed in the Capgo cloud simulator (`capgo simulator start --build-job <jobId>`).
 #
 # Platforms: a release-mode native build always builds both platforms (detect-release refuses
 # native_platform=android|ios with build_mode=release). A single-platform build is a test build only:
-# manual dispatch with build_mode=debug, never submitted to a store, never followed by a baseline or a tag move.
+# manual dispatch with build_mode=debug, never submitted to store review, never followed by a baseline or a
+# tag move. Android debug builds skip Google Play (--no-playstore-upload). iOS debug builds get no App Store
+# Connect key from the workflow, but the key stored on Capgo cannot be excluded for one build, so Capgo may
+# still upload them to App Store Connect/TestFlight (never submitted for review or released).
 #
 # Version reservation: before either platform of a release-mode native build starts, reserve-native-version
 # pushes the tag `capgo-native-version-<version>` onto the release commit (it is never moved or deleted by the
@@ -435,24 +443,36 @@ jobs:
         # Both build jobs depend on this job, so a missing store credential stops the release before either
         # platform builds or submits: otherwise one store could receive the release while the other platform
         # fails, and the baseline (skipped) could not follow. A release-mode native build always builds both
-        # platforms (checked above), so both stores' credentials are required; debug builds never reach the
-        # stores and are exempt.
+        # platforms (checked above), so both stores' credentials are required; debug builds are exempt.
+        # The credentials are stored on Capgo (the build jobs pass none), so check the stored key names.
         if: steps.release-type.outputs.release_type == 'native' && env.CAPGO_BUILD_MODE == 'release'
         env:
-          PLAY_CONFIG_JSON: ${{ secrets.PLAY_CONFIG_JSON }}
-          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
-          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
-          APPLE_KEY_CONTENT: ${{ secrets.APPLE_KEY_CONTENT }}
+          CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
         run: |
+          : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
           MISSING=()
-          for NAME in PLAY_CONFIG_JSON APPLE_KEY_ID APPLE_ISSUER_ID APPLE_KEY_CONTENT; do
-            if [[ -z "${!NAME:-}" ]]; then MISSING+=("$NAME"); fi
+          for PLATFORM in android ios; do
+            case "$PLATFORM" in
+              android) NEEDED=(PLAY_CONFIG_JSON) ;;
+              ios) NEEDED=(APPLE_KEY_ID APPLE_ISSUER_ID APPLE_KEY_CONTENT) ;;
+            esac
+            # Fail closed: an unreadable status counts every key of the platform as missing.
+            RC=0
+            OUT="$(bunx @capgo/cli@latest build credentials remote-status "$APP_ID" --platform "$PLATFORM" -a "$CAPGO_TOKEN" 2>&1 | tr -d '\r')" || RC=$?
+            KEYS="$(printf '%s\n' "$OUT" | sed -n 's/.*Keys:[[:space:]]*//p' | head -n 1 | tr -d ' ')"
+            if [[ "$RC" -ne 0 || -z "$KEYS" ]] || ! grep -qF 'Ready to build with these stored credentials' <<< "$OUT"; then
+              echo "::warning::Could not read ready stored ${PLATFORM} credentials (exit ${RC}): ${OUT}"
+              KEYS=
+            fi
+            for NAME in "${NEEDED[@]}"; do
+              if [[ ",${KEYS}," != *",${NAME},"* ]]; then MISSING+=("${PLATFORM}:${NAME}"); fi
+            done
           done
           if (( ${#MISSING[@]} > 0 )); then
-            echo "::error::Release builds need the store credentials of both platforms; missing secret(s): ${MISSING[*]}. Nothing was built. Add them, or use build_mode=debug for a build that is not shipped." >&2
+            echo "::error::Release builds need the store credentials of both platforms stored on Capgo for ${APP_ID}; missing: ${MISSING[*]}. Nothing was built. Store them with \`bunx @capgo/cli@latest build credentials push ${APP_ID}\`, or use build_mode=debug for a build that is not shipped." >&2
             exit 1
           fi
-          echo "Store credentials present for Google Play and App Store Connect"
+          echo "Store credentials stored on Capgo for Google Play and App Store Connect"
 
   upload-ota:
     name: Live update (Capgo OTA)
@@ -726,14 +746,10 @@ jobs:
       - name: Request Android build
         env:
           CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
-          ANDROID_KEYSTORE_FILE: ${{ secrets.ANDROID_KEYSTORE_FILE }}
-          KEYSTORE_KEY_ALIAS: ${{ secrets.KEYSTORE_KEY_ALIAS }}
-          KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
-          KEYSTORE_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
-          PLAY_CONFIG_JSON: ${{ secrets.PLAY_CONFIG_JSON }}
         run: |
           : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
-          : "${ANDROID_KEYSTORE_FILE:?Missing ANDROID_KEYSTORE_FILE secret}"
+          # Signing (keystore) and the Play service account come from the credentials stored on Capgo, used
+          # automatically because no signing credential is given by flag or env var (see the header).
           # versionName = package.json version (checked > released native version in detect-release); the
           # marketing bump is skipped so both platforms ship exactly that version.
           ARGS=(
@@ -744,10 +760,6 @@ jobs:
             --skip-marketing-version-bump
             --ai-analytics
             --build-mode "$CAPGO_BUILD_MODE"
-            --android-keystore-file "$ANDROID_KEYSTORE_FILE"
-            --keystore-key-alias "$KEYSTORE_KEY_ALIAS"
-            --keystore-key-password "$KEYSTORE_KEY_PASSWORD"
-            --keystore-store-password "$KEYSTORE_STORE_PASSWORD"
             --output-upload
             --output-retention 7d
             -a "$CAPGO_TOKEN"
@@ -755,20 +767,16 @@ jobs:
           if [[ "$CAPGO_BUILD_MODE" == "release" ]]; then
             # A release build is followed by the native baseline (new min_update_version floor) and the tag
             # move: Android users must be able to get this binary from Play, or older Android binaries
-            # would stop receiving live updates with no way to upgrade. detect-release already checked it
-            # (with the iOS key) before either build; kept here for a re-run of this job alone.
-            if [[ -z "${PLAY_CONFIG_JSON:-}" ]]; then
-              echo "::error::PLAY_CONFIG_JSON secret is required for release builds (Play upload). Use build_mode=debug for a build that is not shipped." >&2
-              exit 1
-            fi
+            # would stop receiving live updates with no way to upgrade. detect-release already checked the
+            # stored PLAY_CONFIG_JSON (with the iOS key) before either build.
             ARGS+=(
-              --play-config-json "$PLAY_CONFIG_JSON"
               --android-track production
               --android-release-status completed
             )
           else
-            # Debug builds never reach store users: keep them off Google Play even when the secret is set
-            # (the CLI also reads PLAY_CONFIG_JSON from the environment, so remove it from this process).
+            # Debug builds never reach store users: keep them off Google Play (--no-playstore-upload also
+            # ignores the stored Play config; the CLI reads PLAY_CONFIG_JSON from the environment too, so
+            # make sure this process has none).
             unset PLAY_CONFIG_JSON
             ARGS+=(--no-playstore-upload)
           fi
@@ -878,19 +886,12 @@ jobs:
       - name: Request iOS build (app + widget extension)
         env:
           CAPGO_TOKEN: ${{ secrets.CAPGO_TOKEN }}
-          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
-          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
-          # JSON map {"<bundleId>": {"name", "profile": "<base64>"}}; the CLI reads it from the env. It needs
-          # an App Store profile for both app.capgo.mapp and app.capgo.mapp.widget (ForgrWidget extension).
-          CAPGO_IOS_PROVISIONING_MAP: ${{ secrets.CAPGO_IOS_PROVISIONING_MAP }}
-          APP_STORE_CONNECT_TEAM_ID: ${{ secrets.APP_STORE_CONNECT_TEAM_ID }}
-          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
-          APPLE_ISSUER_ID: ${{ secrets.APPLE_ISSUER_ID }}
-          APPLE_KEY_CONTENT: ${{ secrets.APPLE_KEY_CONTENT }}
         run: |
           : "${CAPGO_TOKEN:?Missing CAPGO_TOKEN secret}"
-          : "${BUILD_CERTIFICATE_BASE64:?Missing BUILD_CERTIFICATE_BASE64 secret}"
-          : "${CAPGO_IOS_PROVISIONING_MAP:?Missing CAPGO_IOS_PROVISIONING_MAP secret}"
+          # Signing (certificate, App Store provisioning profiles for app.capgo.mapp and app.capgo.mapp.widget,
+          # the ForgrWidget extension) and the App Store Connect API key come from the credentials stored on
+          # Capgo, used automatically because no signing credential is given by flag or env var (see the
+          # header).
           # MARKETING_VERSION = package.json version (checked > released native version in detect-release);
           # the marketing bump is skipped so both platforms ship exactly that version (without it, iOS
           # bumps on its own when the version is already live, and the platforms diverge).
@@ -902,9 +903,6 @@ jobs:
             --skip-marketing-version-bump
             --ai-analytics
             --build-mode "$CAPGO_BUILD_MODE"
-            --build-certificate-base64 "$BUILD_CERTIFICATE_BASE64"
-            --p12-password "$P12_PASSWORD"
-            --app-store-connect-team-id "$APP_STORE_CONNECT_TEAM_ID"
             --ios-scheme App
             --ios-target App
             --ios-distribution app_store
@@ -913,30 +911,21 @@ jobs:
             -a "$CAPGO_TOKEN"
           )
           if [[ "$CAPGO_BUILD_MODE" == "release" ]]; then
-            if [[ -z "${APPLE_KEY_ID:-}" || -z "${APPLE_ISSUER_ID:-}" || -z "${APPLE_KEY_CONTENT:-}" ]]; then
-              # Without the App Store Connect API key the build is not submitted to App Store Connect, yet a
-              # release build is followed by the native baseline (new min_update_version floor) and the tag
-              # move, which would stop older iOS binaries from receiving live updates with no new binary to
-              # install. detect-release already checked it (with PLAY_CONFIG_JSON) before either build; kept
-              # here for a re-run of this job alone.
-              echo "::error::APPLE_KEY_ID, APPLE_ISSUER_ID and APPLE_KEY_CONTENT secrets are required for release builds (App Store Connect upload). Use build_mode=debug for a build that is not shipped." >&2
-              exit 1
-            fi
             # The baseline that follows raises the live update floor, so the binary must head to App Store
             # users, not stop in TestFlight: submit it to App Store review and release it once Apple
-            # approves (Android already goes to the Play production track as "completed").
+            # approves (Android already goes to the Play production track as "completed"). detect-release
+            # already checked the stored App Store Connect key (with PLAY_CONFIG_JSON) before either build.
             ARGS+=(
-              --apple-key-id "$APPLE_KEY_ID" --apple-issuer-id "$APPLE_ISSUER_ID" --apple-key-content "$APPLE_KEY_CONTENT"
               --submit-to-store-review --ios-automatic-release --store-release-notes "Bug fixes and improvements."
             )
-          fi
-          if [[ "$CAPGO_BUILD_MODE" != "release" ]]; then
-            # Debug builds get no App Store Connect key, so they are not uploaded to App Store Connect/TestFlight
-            # and stay a Capgo download only (like Android debug builds). The CLI also reads these variables
-            # from the environment, so remove them from this process too.
+          else
+            # Debug builds pass no App Store Connect key and are never submitted for review. The CLI also
+            # reads these variables from the environment, so make sure this process has none. (The key
+            # stored on Capgo cannot be excluded for one build, so Capgo may still upload the build to
+            # App Store Connect/TestFlight.)
             unset APPLE_KEY_ID APPLE_ISSUER_ID APPLE_KEY_CONTENT
-            # Without that key the CLI cannot read the build numbers in App Store Connect to bump them, so
-            # keep the project's build number (a debug build is never uploaded, so it needs no new one).
+            # Keep the project's build number: a debug test build needs no App Store Connect lookup to bump
+            # it ("iOS versions cannot be auto-incremented without App Store Connect credentials").
             ARGS+=(--skip-build-number-bump)
           fi
           bunx @capgo/cli@latest "${ARGS[@]}"
@@ -953,9 +942,9 @@ jobs:
   # advancing it (or the tag) after only one platform shipped would hand the other platform's old binary a
   # bundle it may not support. (A single-platform build is only allowed in debug mode, see detect-release.)
   # Debug builds never reach users, so they never publish a baseline or move the release tag (and do not
-  # need a version bump). Release builds always submit to both stores (Android fails without
-  # PLAY_CONFIG_JSON, iOS without the App Store Connect API key), so the new floor never strands users
-  # without a binary to install.
+  # need a version bump). Release builds always submit to both stores (detect-release fails without the
+  # stored PLAY_CONFIG_JSON or App Store Connect API key), so the new floor never strands users without a
+  # binary to install.
   upload-native-baseline:
     name: Native baseline bundle (Capgo)
     runs-on: ubuntu-latest
