@@ -23,8 +23,13 @@ bun run build && bunx cap sync
 ## Ship
 
 ```bash
-# OTA (JS/CSS only)
-bun run build && bunx @capgo/cli bundle upload app.capgo.mapp --channel production --delta --min-update-version 1.1.0
+# OTA (JS/CSS only): normally the Capgo Release workflow ships it (or run it manually with
+# release_target=ota). A manual upload (only while no Capgo Release run is queued or running) must use the
+# released native version, the native-version note on the capgo-native-production tag, as its floor:
+git fetch --force origin refs/tags/capgo-native-production:refs/tags/capgo-native-production
+FLOOR="$(git for-each-ref --format='%(contents)' refs/tags/capgo-native-production | sed -n 's/^native-version=//p')"
+bun run build && bunx @capgo/cli@latest bundle upload app.capgo.mapp --channel production --delta \
+  --fail-on-incompatible --min-update-version "$FLOOR" --bundle "$(jq -r .version package.json)+manual.$(date +%s)"
 
 # Native (TestFlight)
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -65,6 +70,8 @@ The next native release then needs a `package.json` version above that native ve
 **(b) The shipped commit is not known exactly.** Do not guess: native changes made before the tag would go undetected, and a later web bundle could reach binaries whose native code does not match it. Instead, set `version` in `package.json` above the version in both stores and merge that commit into `main` (its push fails at detection, which is expected), then run **Capgo Release** manually **from `main`** with `release_target=native`, `build_mode=release` and `native_platform=both`. That run builds and submits both platforms, uploads the native baseline, and creates the tag on its own commit with `native-version=<package.json version>`. A bootstrap dispatched from any other ref is refused, and if the tag appears while the run is in progress, it stops instead of overwriting it.
 
 **Channel prerequisite.** The `production` channel must exist: every publishing job reads its current bundle and fails if it cannot (`bunx @capgo/cli@latest channel currentBundle production app.capgo.mapp`). A channel with no bundle linked yet can only be seeded by a native release; a live update refuses to publish to it.
+
+**Native package metadata.** A live update is only published when the channel's linked bundle records its native packages (read from the Capgo API before the upload). A legacy bundle uploaded without that metadata would make `--fail-on-incompatible` skip its comparison, so the live update is refused until a native release (`release_target=native`, `build_mode=release`, `native_platform=both`) links a baseline that records them.
 
 ## Layout
 
