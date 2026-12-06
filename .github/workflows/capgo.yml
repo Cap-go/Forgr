@@ -935,6 +935,9 @@ jobs:
             # and stay a Capgo download only (like Android debug builds). The CLI also reads these variables
             # from the environment, so remove them from this process too.
             unset APPLE_KEY_ID APPLE_ISSUER_ID APPLE_KEY_CONTENT
+            # Without that key the CLI cannot read the build numbers in App Store Connect to bump them, so
+            # keep the project's build number (a debug build is never uploaded, so it needs no new one).
+            ARGS+=(--skip-build-number-bump)
           fi
           bunx @capgo/cli@latest "${ARGS[@]}"
 
