@@ -27,6 +27,12 @@ const config: CapacitorConfig = {
     Keyboard: {
       resize: 'native',
     },
+    // Capacitor 9 defaults Android to 'native' insets, which stops the WebView
+    // from exposing the safe-area insets that src/styles.css reads. Keep the
+    // Capacitor 8 behavior.
+    SystemBars: {
+      insetsHandling: 'css',
+    },
   },
 };
 
