@@ -111,8 +111,10 @@ so prevent it before merging:
 3. Dispatch the Capgo Release workflow from `main` with
    `release_target=native`, `build_mode=release`, `native_platform=both`,
    after the review notes are in App Store Connect (see above).
-4. Until that native release succeeds (the `capgo-native-<channel>` tag has
-   moved to a commit containing the feature), merge nothing else to `main`
+4. Until a native release succeeds whose commit contains every feature
+   merged this way (the `capgo-native-<channel>` tag has moved to a commit
+   that includes all of them; a feature merged after a release was dispatched
+   needs another native release), merge nothing else to `main`
    without `[skip ci]`, and dispatch no manual live update
    (`release_target=ota` or `auto`), even one that only checks for native
    changes. Either would publish a live update built from a tree that already
