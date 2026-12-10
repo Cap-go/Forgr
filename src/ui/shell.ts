@@ -1276,7 +1276,7 @@ export class Shell {
         void CapacitorUpdater.current().then((c) => {
           // The built-in bundle reports the native version as its "version"; its id is what tells it apart.
           const builtin = c.bundle.id === 'builtin';
-          version.textContent = builtin ? `Forgr ${c.native}` : `Forgr ${c.native} · ${c.bundle.version}`;
+          version.textContent = builtin ? `Version ${c.native}` : `Version ${c.native} · update ${c.bundle.version}`;
         }).catch(() => undefined);
       }
       const open = (url: string) => {
@@ -1329,6 +1329,10 @@ export class Shell {
         h('div', { class: 'group' },
           h('button', { class: 'row', onclick: () => { close(); this.showOnboarding(); } }, h('span', { class: 'row-title' }, 'Show the Tour Again'), icon('chevron', 'icon row-icon'))),
         h('p', { class: 'group-footer' }, 'In any tool, pinch with three fingers to open the switcher: Home, Edit, or another tool. Spread three fingers to go back.'),
+        h('div', { class: 'section-label' }, 'Live updates'),
+        h('div', { class: 'group' },
+          h('div', { class: 'row' },
+            h('span', { class: 'row-sub' }, LIVE_UPDATES_DISCLOSURE))),
         h('div', { class: 'section-label' }, 'About'),
         h('div', { class: 'group' },
           link('Privacy Policy', APP_LINKS.privacy),
@@ -1491,6 +1495,8 @@ function beginLabel(name: string): string {
 
 const AUTHOR_URL = 'https://x.com/martindonadieu';
 const CAPGO_URL = 'https://capgo.app/?utm_source=mapp&utm_medium=app&utm_campaign=settings';
+// App Review 2.5.19: live updates are disclosed to users (and in store/app-review-notes.md for App Review).
+const LIVE_UPDATES_DISCLOSURE = "Forgr uses Capgo live updates to deliver bug fixes and small improvements between App Store and Google Play releases. Live updates only change the app's web content. New features and permissions always come through a store update.";
 
 function capgoLogo(): Element {
   const tpl = document.createElement('template');
