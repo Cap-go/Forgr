@@ -100,7 +100,17 @@ features. A new feature, a new permission or a change to the app's purpose
 must ship as a native release (`release_target=native`, `build_mode=release`),
 even when only `src/` changes. The workflow routes `src/`-only changes to a
 live update automatically, so this is a rule for whoever merges and releases:
-the in-app text and the App Review notes both promise it.
+the in-app text and the App Review notes both promise it. A later manual
+native run does not stop the live update that the merge push already started,
+so prevent it before merging:
+
+1. In the feature PR, bump the root `package.json` version above the version
+   in the stores (a native release requires a new version).
+2. Merge with `[skip ci]` in the merge (squash) commit message, so the push to
+   `main` starts no Capgo Release run and no live update.
+3. Dispatch the Capgo Release workflow from `main` with
+   `release_target=native`, `build_mode=release`, `native_platform=both`,
+   after the review notes are in App Store Connect (see above).
 
 ## Store assets
 
