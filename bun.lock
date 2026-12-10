@@ -43,7 +43,7 @@
         "@capgo/capacitor-sheets": "^9.0.3",
         "@capgo/capacitor-speech-recognition": "^9.0.0",
         "@capgo/capacitor-speech-synthesis": "^9.0.0",
-        "@capgo/capacitor-updater": "^9.0.6",
+        "@capgo/capacitor-updater": "^9.1.0",
         "@capgo/capacitor-volume-buttons": "^9.0.0",
         "@capgo/capacitor-widget-kit": "^9.0.3",
         "@capgo/http-stream": "file:./plugins/http-stream",
@@ -152,7 +152,7 @@
 
     "@capgo/capacitor-speech-synthesis": ["@capgo/capacitor-speech-synthesis@9.0.0", "", { "peerDependencies": { "@capacitor/core": "^9.0.0" } }, "sha512-SoWBai13Hd+oEZw1ykZs2YT5OEAtm1EPjKuHPeezVZ1ijFHc+FsGmIlJKeYCsuTpty4pnME4bgy2ramBskBSmw=="],
 
-    "@capgo/capacitor-updater": ["@capgo/capacitor-updater@9.0.6", "", { "peerDependencies": { "@capacitor/core": "^9.0.0" } }, "sha512-v8qDjvGUYcTMHnIJHyd+2Nka+JfxA3xWwXi4ZF+L48wb4XjgZVB1+1dhr1pCO99mAfsjw96K1MBNVQ929DWFyQ=="],
+    "@capgo/capacitor-updater": ["@capgo/capacitor-updater@9.1.0", "", { "peerDependencies": { "@capacitor/core": "^9.0.0" } }, "sha512-9DIOctReOwWjOp13KXaeuzKGHsw5CZ09G7maN442mqURpdAtDF150jfjppiPW0mbxjWTAdcKoeOXA0xxbv1W9w=="],
 
     "@capgo/capacitor-volume-buttons": ["@capgo/capacitor-volume-buttons@9.0.0", "", { "peerDependencies": { "@capacitor/core": "^9.0.0" } }, "sha512-87er9qHVvp2FWrfKD7ZLmIcPJbuZKdoEzHhkTNDJFNXoBqkq/GBY1QywhvtQ1zNy7YS9riDYP2zOc6V41+fWiA=="],
 
