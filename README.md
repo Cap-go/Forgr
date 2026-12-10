@@ -82,6 +82,13 @@ src/skills/*   Capgo skills bundled for the model
 store/icon     1024 icon
 ```
 
+## App Review notes
+
+Every App Store submission must carry the live update disclosure in App Store
+Connect > App Review Information > Notes. The text is in
+`store/app-review-notes.md`; paste it on each submission. Users see the same
+disclosure in Settings > Live updates.
+
 ## Store assets
 
 `store/screenshots/{6.9,6.5}` (framed) and `store/video/mapp-app-preview.mp4`
