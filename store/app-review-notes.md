@@ -3,6 +3,9 @@
 Source of truth for the App Review notes. Nothing in the release pipeline sets
 them, so paste the block below into App Store Connect > App Review Information >
 Notes on every submission (keep any other notes, such as test steps, alongside it).
+Native releases are submitted for review automatically by the release workflow,
+so the notes must be in place before a native release starts (see "App Review
+notes" in the README, which also covers what may ship as a live update).
 
 ## Live updates disclosure (Capgo)
 

@@ -86,8 +86,21 @@ store/icon     1024 icon
 
 Every App Store submission must carry the live update disclosure in App Store
 Connect > App Review Information > Notes. The text is in
-`store/app-review-notes.md`; paste it on each submission. Users see the same
-disclosure in Settings > Live updates.
+`store/app-review-notes.md`. Users see the same disclosure in Settings > Live
+updates.
+
+The release workflow submits native release builds to App Review on its own
+and does not set these notes. So before anything starts a native release (a
+push to `main` that touches native paths, or a manual `release_target=native`
+run), check that the block is already in the Notes of the version being
+submitted in App Store Connect, and add it there first if it is missing.
+
+Live updates are only for bug fixes and small improvements to existing
+features. A new feature, a new permission or a change to the app's purpose
+must ship as a native release (`release_target=native`, `build_mode=release`),
+even when only `src/` changes. The workflow routes `src/`-only changes to a
+live update automatically, so this is a rule for whoever merges and releases:
+the in-app text and the App Review notes both promise it.
 
 ## Store assets
 
