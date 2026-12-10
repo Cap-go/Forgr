@@ -1268,6 +1268,8 @@ jobs:
           ARGS=(
             build request "$APP_ID"
             --platform ios
+            # Capacitor 9 requires Xcode 27 (iOS 27 SDK).
+            --xcode-version 27
             --path .
             --sync-ios-version
             --skip-marketing-version-bump
