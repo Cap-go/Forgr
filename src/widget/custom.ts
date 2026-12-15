@@ -1063,6 +1063,11 @@ export class CustomWidgetStore {
     const existing = this.get(safeId);
     if (!existing) return;
 
+    const hasPendingState = this.pendingNativeUpdates.get(safeId) === true;
+    const preDeleteNative = !hasPendingState
+      ? (await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))).activity
+      : null;
+
     let nativeCleaned = false;
     try {
       await this.kit.endTemplateActivity({ activityId: safeId });
@@ -1102,11 +1107,34 @@ export class CustomWidgetStore {
         await this.persistPendingNativeDeletesBestEffort();
       }
       if (nativeCleaned) {
+        if (!hasPendingState) {
+          const postDeleteNative = (
+            await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))
+          ).activity;
+          const authoritativePre = preDeleteNative && preDeleteNative.status === 'active' ? preDeleteNative : null;
+          if (authoritativePre && (authoritativePre.revision > existing.revision || authoritativePre.updatedAt > existing.updatedAt)) {
+            existing.state = cloneJson(authoritativePre.state);
+            existing.timers = cloneJson(authoritativePre.timers);
+            existing.revision = authoritativePre.revision;
+            existing.updatedAt = authoritativePre.updatedAt;
+          }
+          if (postDeleteNative && postDeleteNative.revision > (authoritativePre?.revision ?? existing.revision) + 1) {
+            existing.state = cloneJson(postDeleteNative.state);
+          }
+        }
         const restored = await this.pushToNative(existing, {
           includeState: true,
           isDefault: this.activeId === safeId,
         });
-        if (!restored) {
+        if (restored) {
+          if (this.pendingNativeUpdates.delete(safeId)) {
+            this.savePendingNativeUpdates();
+          }
+          existing.timers = cloneJson(restored.timers);
+          existing.revision = restored.revision;
+          existing.updatedAt = restored.updatedAt;
+          await this.writeWidgetFile(existing).catch(() => undefined);
+        } else {
           this.pendingNativeUpdates.set(safeId, true);
           this.savePendingNativeUpdates();
         }

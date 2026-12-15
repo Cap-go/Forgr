@@ -2025,5 +2025,67 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     const restartedAfterFullDisk = new CustomWidgetStore(fullDiskFs, delKit);
     await restartedAfterFullDisk.load();
     expect(restartedAfterFullDisk.get('enospc-del-w')?.name).toBe('Full Disk Widget');
+
+    // 10) Failed local delete rollback preserves newer native state AND honors queued pending state updates
+    localStorage.clear();
+    const delRollbackMem = createMemoryFs();
+    let failDelRollbackRmdir = false;
+    let failDelRollbackNativeUpdate = false;
+    const delRollbackFs = {
+      ...delRollbackMem.fs,
+      rmdir: async (opts: { path: string }) => {
+        if (failDelRollbackRmdir) throw new Error('Permission denied');
+        return delRollbackMem.fs.rmdir(opts);
+      },
+    };
+    const delRollbackKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      updateTemplateActivity: async (opts) => {
+        if (failDelRollbackNativeUpdate) throw new Error('native update unavailable');
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const delRollbackStore = new CustomWidgetStore(delRollbackFs, delRollbackKit);
+    await delRollbackStore.create({
+      id: 'rollback-native-w',
+      name: 'Rollback Native Advance',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+      activate: true,
+    });
+    await CapgoWidgetKit.performTemplateAction({
+      activityId: 'rollback-native-w',
+      actionId: 'add-cup',
+      sourceId: 'add-cup',
+    });
+    failDelRollbackRmdir = true;
+    await expect(delRollbackStore.delete('rollback-native-w')).rejects.toThrow('Permission denied');
+    expect(delRollbackStore.require('rollback-native-w').state.cups).toBe(3);
+    const nativeAfterAdvanceRollback = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'rollback-native-w' })).activity;
+    expect(nativeAfterAdvanceRollback?.status).toBe('active');
+    expect(nativeAfterAdvanceRollback?.state.cups).toBe(3);
+    failDelRollbackRmdir = false;
+
+    await delRollbackStore.create({
+      id: 'rollback-queued-w',
+      name: 'Rollback Queued Local',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+      activate: false,
+    });
+    failDelRollbackNativeUpdate = true;
+    await delRollbackStore.setState('rollback-queued-w', { cups: 10 }, true);
+    expect(delRollbackStore.require('rollback-queued-w').state.cups).toBe(10);
+
+    failDelRollbackNativeUpdate = false;
+    failDelRollbackRmdir = true;
+    await expect(delRollbackStore.delete('rollback-queued-w')).rejects.toThrow('Permission denied');
+    expect(delRollbackStore.require('rollback-queued-w').state.cups).toBe(10);
+    const nativeAfterQueuedRollback = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'rollback-queued-w' })).activity;
+    expect(nativeAfterQueuedRollback?.status).toBe('active');
+    expect(nativeAfterQueuedRollback?.state.cups).toBe(10);
+    failDelRollbackRmdir = false;
   });
 });
