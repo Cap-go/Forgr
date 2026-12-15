@@ -2948,14 +2948,18 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
         return CapgoWidgetKit.endTemplateActivity(opts);
       },
     };
+    const eioFocusTpl = STARTER_WIDGETS.find((w) => w.key === 'focus-timer')!;
     const eioStore = new CustomWidgetStore(eioFs, eioKit);
     await eioStore.create({
       id: 'eio-survives-w',
       name: 'EIO Survives',
       size: 'small',
-      definition: STARTER_WIDGETS[0].definition,
-      state: { cups: 1, goal: 8 },
+      definition: eioFocusTpl.definition,
+      state: eioFocusTpl.state,
     });
+    await eioStore.performAction('eio-survives-w', 'toggle-timer', 'toggle');
+    const eioTimerBefore = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'eio-survives-w' })).activity?.timers.focus;
+    expect(eioTimerBefore?.status).toBe('running');
     await eioStore.create({
       id: 'eio-unlinked-w',
       name: 'EIO Unlinked',
@@ -2974,22 +2978,41 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     expect(eioStore.get('eio-survives-w')?.name).toBe('EIO Survives');
     expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('eio-survives-w');
 
+    // Codex P2 (4930796902): if EIO persists on the next startup syncAll(), load() skips the unreadable folder,
+    // so syncAll() must retain pendingNativeDeletes and NOT call endTemplateActivity or lose the running timer.
+    const eioStillFailing = new CustomWidgetStore(eioFs, eioKit);
+    await eioStillFailing.syncAll();
+    expect(eioEndCalls).toBe(0);
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('eio-survives-w');
+    const eioNativeWhileFailing = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'eio-survives-w' })).activity;
+    expect(eioNativeWhileFailing?.status).toBe('active');
+    expect(eioNativeWhileFailing?.timers.focus?.status).toBe('running');
+    expect(eioNativeWhileFailing?.timers.focus?.startedAt).toBe(eioTimerBefore?.startedAt);
+
     // Once I/O recovers, restart + syncAll() sees widget on disk, drops pending delete, and leaves native active
     failEioRmdir = false;
     failEioReadWidget = false;
     const eioRestarted1 = new CustomWidgetStore(eioFs, eioKit);
     await eioRestarted1.syncAll();
     expect(eioRestarted1.get('eio-survives-w')?.name).toBe('EIO Survives');
-    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'eio-survives-w' })).activity?.status).toBe('active');
+    const eioNativeRecovered = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'eio-survives-w' })).activity;
+    expect(eioNativeRecovered?.status).toBe('active');
+    expect(eioNativeRecovered?.timers.focus?.status).toBe('running');
     expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).not.toContain('eio-survives-w');
 
-    // Outcome B: widget.json was unlinked before EIO rmdir + EIO readFile -> journal stays armed so restart syncAll() cleans native
+    // Outcome B: widget.json was unlinked before EIO rmdir + EIO readFile -> journal stays armed through persistent EIO, then syncAll() cleans native
     failEioRmdir = true;
     unlinkBeforeEio = true;
     failEioReadWidget = true;
     eioEndCalls = 0;
     await expect(eioRestarted1.delete('eio-unlinked-w')).rejects.toThrow('EIO');
     expect(eioEndCalls).toBe(0);
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('eio-unlinked-w');
+
+    const eioUnlinkedStillFailing = new CustomWidgetStore(eioFs, eioKit);
+    await eioUnlinkedStillFailing.syncAll();
+    expect(eioEndCalls).toBe(0);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'eio-unlinked-w' })).activity?.status).toBe('active');
     expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('eio-unlinked-w');
 
     failEioRmdir = false;

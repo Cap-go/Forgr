@@ -712,6 +712,15 @@ export class CustomWidgetStore {
         await this.persistPendingNativeDeletesBestEffort();
         continue;
       }
+      const persistedStatus = await this.checkPersistedWidgetStatus(staleDeletedId);
+      if (persistedStatus === 'present') {
+        this.pendingNativeDeletes.delete(staleDeletedId);
+        await this.persistPendingNativeDeletesBestEffort();
+        continue;
+      }
+      if (persistedStatus === 'unknown') {
+        continue;
+      }
       try {
         await this.kit.endTemplateActivity({ activityId: staleDeletedId });
         this.pendingNativeDeletes.delete(staleDeletedId);
