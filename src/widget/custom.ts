@@ -409,48 +409,81 @@ export class CustomWidgetStore {
     }
   }
 
+  private async syncDefaultFlag(id: string, isDefault: boolean): Promise<void> {
+    const safeId = assertSafeWidgetId(id);
+    await this.enqueueWidgetOp(safeId, async () => {
+      await this.load();
+      const widget = this.get(safeId);
+      if (!widget || (this.activeId === safeId) !== isDefault) return;
+      const native = await this.pushToNative(widget, { includeState: false, isDefault });
+      if (!native) return;
+      widget.state = cloneJson(native.state);
+      widget.timers = cloneJson(native.timers);
+      widget.revision = native.revision;
+      widget.updatedAt = native.updatedAt;
+      await this.writeWidgetFile(widget);
+      if (isDefault && this.activeId === safeId) {
+        this.syncedActiveId = safeId;
+      }
+    });
+  }
+
   async setActive(id: string): Promise<CustomWidgetMeta> {
     const safeId = assertSafeWidgetId(id);
-    await this.load();
-    const target = this.require(safeId);
-    const previousId = this.getActiveId();
-    if (previousId === target.id && this.syncedActiveId === target.id) return target;
-
-    const nativeTarget = await this.pushToNative(target, { includeState: false, isDefault: true });
-    if (!nativeTarget) {
-      throw new Error(`Could not activate widget "${target.name}" on the Home Screen.`);
-    }
-
-    this.activeId = target.id;
-    this.syncedActiveId = target.id;
-    writeLocalPref(ACTIVE_KEY, target.id);
-    target.state = cloneJson(nativeTarget.state);
-    target.timers = cloneJson(nativeTarget.timers);
-    target.revision = nativeTarget.revision;
-    target.updatedAt = nativeTarget.updatedAt;
-    await this.writeWidgetFile(target);
-
-    if (previousId && previousId !== target.id) {
-      const prev = this.get(previousId);
-      if (prev) {
-        const nativePrev = await this.pushToNative(prev, { includeState: false, isDefault: false });
-        if (nativePrev) {
-          prev.state = cloneJson(nativePrev.state);
-          prev.timers = cloneJson(nativePrev.timers);
-          prev.revision = nativePrev.revision;
-          prev.updatedAt = nativePrev.updatedAt;
-          await this.writeWidgetFile(prev);
-        }
+    const result = await this.enqueueWidgetOp(safeId, async () => {
+      await this.load();
+      const target = this.require(safeId);
+      const previousId = this.getActiveId();
+      if (previousId === target.id && this.syncedActiveId === target.id) {
+        return { target, demoteId: null as string | null, changed: false };
       }
+
+      const nativeTarget = await this.pushToNative(target, { includeState: false, isDefault: true });
+      if (!nativeTarget) {
+        throw new Error(`Could not activate widget "${target.name}" on the Home Screen.`);
+      }
+
+      this.activeId = target.id;
+      this.syncedActiveId = target.id;
+      writeLocalPref(ACTIVE_KEY, target.id);
+      target.state = cloneJson(nativeTarget.state);
+      target.timers = cloneJson(nativeTarget.timers);
+      target.revision = nativeTarget.revision;
+      target.updatedAt = nativeTarget.updatedAt;
+      await this.writeWidgetFile(target);
+
+      return {
+        target,
+        demoteId: previousId && previousId !== target.id ? previousId : null,
+        changed: true,
+      };
+    });
+
+    if (result.demoteId) {
+      await this.syncDefaultFlag(result.demoteId, false);
     }
-    this.emit();
-    return target;
+    if (result.changed) {
+      this.emit();
+    }
+    return result.target;
   }
 
   async create(input: CreateCustomWidgetInput): Promise<CustomWidgetMeta> {
+    const id = assertSafeWidgetId(input.id?.trim() || newWidgetId());
+    const created = await this.enqueueWidgetOp(id, () => this.createUnlocked(id, input));
+    if (created.demoteId) {
+      await this.syncDefaultFlag(created.demoteId, false);
+    }
+    this.emit();
+    return created.widget;
+  }
+
+  private async createUnlocked(
+    id: string,
+    input: CreateCustomWidgetInput,
+  ): Promise<{ widget: CustomWidgetMeta; demoteId: string | null }> {
     await this.load();
     const now = Date.now();
-    const id = assertSafeWidgetId(input.id?.trim() || newWidgetId());
     const size = normalizeWidgetSize(input.size);
     const state = cloneJson(input.state ?? {});
     const definition = cloneJson(input.definition);
@@ -483,6 +516,7 @@ export class CustomWidgetStore {
     else this.widgets.push(widget);
     await this.writeWidgetFile(widget);
 
+    let demoteId: string | null = null;
     const native = await this.pushToNative(widget, { includeState: true, isDefault: shouldActivate });
     if (native) {
       widget.timers = cloneJson(native.timers);
@@ -493,23 +527,12 @@ export class CustomWidgetStore {
         this.syncedActiveId = widget.id;
         writeLocalPref(ACTIVE_KEY, widget.id);
         if (previousId && previousId !== widget.id) {
-          const prev = this.get(previousId);
-          if (prev) {
-            const nativePrev = await this.pushToNative(prev, { includeState: false, isDefault: false });
-            if (nativePrev) {
-              prev.state = cloneJson(nativePrev.state);
-              prev.timers = cloneJson(nativePrev.timers);
-              prev.revision = nativePrev.revision;
-              prev.updatedAt = nativePrev.updatedAt;
-              await this.writeWidgetFile(prev);
-            }
-          }
+          demoteId = previousId;
         }
       }
       await this.writeWidgetFile(widget);
     }
-    this.emit();
-    return widget;
+    return { widget, demoteId };
   }
 
   async update(id: string, patch: UpdateCustomWidgetPatch): Promise<CustomWidgetMeta> {
@@ -562,20 +585,37 @@ export class CustomWidgetStore {
 
   async upsert(id: string, input: CreateCustomWidgetInput): Promise<CustomWidgetMeta> {
     const safeId = assertSafeWidgetId(id);
-    await this.load();
-    const existing = this.get(safeId);
-    if (!existing) return this.create({ ...input, id: safeId });
-    return this.update(safeId, {
-      name: input.name,
-      emoji: input.emoji,
-      color: input.color,
-      description: input.description,
-      size: input.size,
-      appId: input.appId,
-      backgroundColor: input.backgroundColor,
-      definition: input.definition,
-      ...(input.state !== undefined ? { state: input.state } : {}),
+    let createdDemoteId: string | null = null;
+    let wasCreated = false;
+    const widget = await this.enqueueWidgetOp(safeId, async () => {
+      await this.load();
+      const existing = this.get(safeId);
+      if (!existing) {
+        const created = await this.createUnlocked(safeId, input);
+        createdDemoteId = created.demoteId;
+        wasCreated = true;
+        return created.widget;
+      }
+      return this.updateUnlocked(safeId, {
+        name: input.name,
+        emoji: input.emoji,
+        color: input.color,
+        description: input.description,
+        size: input.size,
+        appId: input.appId,
+        backgroundColor: input.backgroundColor,
+        definition: input.definition,
+        ...(input.state !== undefined ? { state: input.state } : {}),
+      });
     });
+
+    if (createdDemoteId) {
+      await this.syncDefaultFlag(createdDemoteId, false);
+    }
+    if (wasCreated) {
+      this.emit();
+    }
+    return widget;
   }
 
   /**
@@ -622,20 +662,34 @@ export class CustomWidgetStore {
           });
           const applied = res.activity;
           if (!applied) break;
-          if (applied.revision > beforeRev + 1 && knownEventIds !== null) {
-            const afterEvents = await this.kit.listTemplateEvents({ activityId: safeId }).catch(() => ({ events: [] }));
-            const newEvents = afterEvents.events.filter(
-              (e) => !knownEventIds!.has(e.eventId) && e.createdAt >= initialBeforeUpdatedAt,
-            );
-            for (const ev of afterEvents.events) knownEventIds.add(ev.eventId);
-            if (newEvents.length > 0) {
-              if (attempt < MAX_MERGE_ATTEMPTS - 1) {
-                const latestEvent = [...newEvents].sort((a, b) => b.createdAt - a.createdAt)[0];
-                baseState = cloneJson(latestEvent.state);
-                beforeRev = applied.revision;
-                continue;
+          if (knownEventIds === null) {
+            if (applied.revision > beforeRev + 1) {
+              console.warn(
+                `[CustomWidgetStore] Concurrent update detected for widget "${safeId}" (revision ${beforeRev} -> ${applied.revision}), but action replay is disabled because initial event listing failed.`,
+              );
+            }
+          } else {
+            const afterEvents = await this.kit.listTemplateEvents({ activityId: safeId }).catch(() => null);
+            if (!afterEvents) {
+              if (applied.revision > beforeRev + 1) {
+                console.warn(
+                  `[CustomWidgetStore] Concurrent update detected for widget "${safeId}" (revision ${beforeRev} -> ${applied.revision}), and post-update event listing failed.`,
+                );
               }
-              console.warn(`[CustomWidgetStore] Exhausted ${MAX_MERGE_ATTEMPTS} setState merge retries for widget "${safeId}" after concurrent action.`);
+            } else {
+              const newEvents = afterEvents.events.filter(
+                (e) => !knownEventIds!.has(e.eventId) && e.createdAt >= initialBeforeUpdatedAt,
+              );
+              for (const ev of afterEvents.events) knownEventIds.add(ev.eventId);
+              if (newEvents.length > 0) {
+                if (attempt < MAX_MERGE_ATTEMPTS - 1) {
+                  const latestEvent = [...newEvents].sort((a, b) => b.createdAt - a.createdAt)[0];
+                  baseState = cloneJson(latestEvent.state);
+                  beforeRev = applied.revision;
+                  continue;
+                }
+                console.warn(`[CustomWidgetStore] Exhausted ${MAX_MERGE_ATTEMPTS} setState merge retries for widget "${safeId}" after concurrent action.`);
+              }
             }
           }
           widget.state = cloneJson(applied.state);
@@ -702,13 +756,18 @@ export class CustomWidgetStore {
 
   async delete(id: string): Promise<void> {
     const safeId = assertSafeWidgetId(id);
-    return this.enqueueWidgetOp(safeId, () => this.deleteUnlocked(safeId));
+    const result = await this.enqueueWidgetOp(safeId, () => this.deleteUnlocked(safeId));
+    if (!result.deleted) return;
+    if (result.promoteId) {
+      await this.syncDefaultFlag(result.promoteId, true);
+    }
+    this.emit();
   }
 
-  private async deleteUnlocked(safeId: string): Promise<void> {
+  private async deleteUnlocked(safeId: string): Promise<{ deleted: boolean; promoteId: string | null }> {
     await this.load();
     const existing = this.get(safeId);
-    if (!existing) return;
+    if (!existing) return { deleted: false, promoteId: null };
 
     const prevWidgets = this.widgets;
     if (!this.useFallbackStorage) {
@@ -724,6 +783,7 @@ export class CustomWidgetStore {
       }
     }
 
+    let promoteId: string | null = null;
     if (this.syncedActiveId === safeId) {
       this.syncedActiveId = null;
     }
@@ -731,20 +791,7 @@ export class CustomWidgetStore {
       const nextActive = this.list()[0]?.id ?? null;
       this.activeId = nextActive;
       writeLocalPref(ACTIVE_KEY, nextActive);
-      if (nextActive) {
-        const nextWidget = this.get(nextActive);
-        if (nextWidget) {
-          const nativeNext = await this.pushToNative(nextWidget, { includeState: false, isDefault: true });
-          if (nativeNext) {
-            nextWidget.state = cloneJson(nativeNext.state);
-            nextWidget.timers = cloneJson(nativeNext.timers);
-            nextWidget.revision = nativeNext.revision;
-            nextWidget.updatedAt = nativeNext.updatedAt;
-            await this.writeWidgetFile(nextWidget);
-            this.syncedActiveId = nextActive;
-          }
-        }
-      }
+      promoteId = nextActive;
     }
     try {
       await this.kit.endTemplateActivity({ activityId: safeId });
@@ -752,7 +799,7 @@ export class CustomWidgetStore {
     } catch {
       // Ignore off-device errors.
     }
-    this.emit();
+    return { deleted: true, promoteId };
   }
 
   async unlinkApp(appId: string): Promise<void> {

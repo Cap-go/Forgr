@@ -1012,4 +1012,133 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     const nativeConcurrent = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'concurrent-w' })).activity;
     expect(nativeConcurrent?.state).toEqual({ a: 1, b: 1 });
   });
+
+  test('serializes concurrent upsert and setActive+setState, recovers zero-gap action overwrites, and logs when replay is disabled', async () => {
+    const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 12));
+    const memFs = createMemoryFs();
+    let triggerZeroGapOverwrite = false;
+    let zeroGapCalls = 0;
+    let failInitialEvents = false;
+    let triggerRevJump = false;
+
+    const testKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      listTemplateEvents: async (opts) => {
+        if (failInitialEvents) {
+          failInitialEvents = false;
+          throw new Error('events temporarily unavailable');
+        }
+        return CapgoWidgetKit.listTemplateEvents(opts);
+      },
+      getTemplateActivity: async (opts) => {
+        await delay();
+        return CapgoWidgetKit.getTemplateActivity(opts);
+      },
+      updateTemplateActivity: async (opts) => {
+        await delay();
+        if (triggerZeroGapOverwrite) {
+          triggerZeroGapOverwrite = false;
+          zeroGapCalls += 1;
+          const prevRev = (await CapgoWidgetKit.getTemplateActivity({ activityId: opts.activityId })).activity!.revision;
+          await CapgoWidgetKit.performTemplateAction({
+            activityId: opts.activityId,
+            actionId: 'add-cup',
+            sourceId: 'add-cup',
+          });
+          // Simulate non-atomic native overwrite returning prevRev + 1 despite the concurrent action event.
+          const rawStore = JSON.parse(localStorage.getItem('capgo-widget-kit-preview-store-v2')!) as {
+            activities: Record<string, { revision: number }>;
+          };
+          rawStore.activities[opts.activityId].revision = prevRev;
+          localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(rawStore));
+          return CapgoWidgetKit.updateTemplateActivity(opts);
+        }
+        if (triggerRevJump) {
+          triggerRevJump = false;
+          await CapgoWidgetKit.updateTemplateActivity({
+            activityId: opts.activityId,
+            state: { cups: 7, goal: 8 },
+          });
+        }
+        zeroGapCalls += opts.activityId === 'zero-gap' ? 1 : 0;
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+
+    const store = new CustomWidgetStore(memFs.fs, testKit);
+
+    // 1) Overlapping concurrent upserts for the same new id create only once and keep both patches.
+    await Promise.all([
+      store.upsert('same-new', {
+        name: 'First',
+        size: 'small',
+        definition: STARTER_WIDGETS[0].definition,
+        state: { n: 1 },
+      }),
+      store.upsert('same-new', {
+        name: 'Second',
+        size: 'small',
+        definition: STARTER_WIDGETS[0].definition,
+      }),
+    ]);
+    expect(store.list().filter((w) => w.id === 'same-new')).toHaveLength(1);
+    expect(store.require('same-new').name).toBe('Second');
+    expect(store.require('same-new').state.n).toBe(1);
+
+    // 2) Overlapping setActive and setState on the same widget keep the latest state both locally and natively.
+    await store.create({
+      id: 'first-active',
+      name: 'First Active',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: true,
+    });
+    await store.create({
+      id: 'overlap-active',
+      name: 'Overlap Active',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: false,
+    });
+    await Promise.all([
+      store.setActive('overlap-active'),
+      store.setState('overlap-active', { goal: 10 }, true),
+    ]);
+    expect(store.require('overlap-active').state).toEqual({ cups: 1, goal: 10 });
+    const nativeOverlap = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'overlap-active' })).activity;
+    expect(nativeOverlap?.state).toEqual({ cups: 1, goal: 10 });
+    expect(nativeOverlap?.definition.metadata?.isDefault).toBe(true);
+
+    // 3) Zero-revision-gap overwrite still recovers concurrent Home Screen action events.
+    await store.create({
+      id: 'zero-gap',
+      name: 'Zero Gap',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 3, goal: 8 },
+    });
+    triggerZeroGapOverwrite = true;
+    zeroGapCalls = 0;
+    const recoveredZeroGap = await store.setState('zero-gap', { goal: 10 }, true);
+    expect(zeroGapCalls).toBe(2);
+    expect(recoveredZeroGap.state).toEqual({ cups: 4, goal: 10 });
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'zero-gap' })).activity?.state).toEqual({
+      cups: 4,
+      goal: 10,
+    });
+
+    // 4) When initial listTemplateEvents fails and revision jumps, a warning is logged.
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      failInitialEvents = true;
+      triggerRevJump = true;
+      await store.setState('zero-gap', { goal: 12 }, true);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('action replay is disabled');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
