@@ -82,6 +82,46 @@ src/skills/*   Capgo skills bundled for the model
 store/icon     1024 icon
 ```
 
+## App Review notes
+
+Every App Store submission must carry the live update disclosure in App Store
+Connect > App Review Information > Notes. The text is in
+`store/app-review-notes.md`. Users see the same disclosure in Settings > Live
+updates.
+
+The release workflow submits native release builds to App Review on its own
+and does not set these notes. So before anything starts a native release (a
+push to `main` that touches native paths, or a manual `release_target=native`
+run), check that the block is already in the Notes of the version being
+submitted in App Store Connect, and add it there first if it is missing.
+
+Live updates are only for bug fixes and small improvements to existing
+features. A new feature, a new permission or a change to the app's purpose
+must ship as a native release (`release_target=native`, `build_mode=release`),
+even when only `src/` changes. The workflow routes `src/`-only changes to a
+live update automatically, so this is a rule for whoever merges and releases:
+the in-app text and the App Review notes both promise it. A later manual
+native run does not stop the live update that the merge push already started,
+so for any such change (call it a store-only change: a new feature, a new
+permission or a change of purpose) prevent it before merging:
+
+1. In the PR, bump the root `package.json` version above the version
+   in the stores (a native release requires a new version).
+2. Merge with `[skip ci]` in the merge (squash) commit message, so the push to
+   `main` starts no Capgo Release run and no live update.
+3. Dispatch the Capgo Release workflow from `main` with
+   `release_target=native`, `build_mode=release`, `native_platform=both`,
+   after the review notes are in App Store Connect (see above).
+4. Until a native release succeeds whose commit contains every store-only
+   change merged this way (the `capgo-native-<channel>` tag has moved to a
+   commit that includes all of them; a store-only change merged after a
+   release was dispatched needs another native release), merge nothing else to `main`
+   without `[skip ci]`, and dispatch no manual live update
+   (`release_target=ota` or `auto`), even one that only checks for native
+   changes. Either would publish a live update built from a tree that already
+   contains the store-only change. If the native release fails, fix it and re-run it
+   before resuming normal merges or live updates.
+
 ## Store assets
 
 `store/screenshots/{6.9,6.5}` (framed) and `store/video/mapp-app-preview.mp4`
