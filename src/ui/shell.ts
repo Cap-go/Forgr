@@ -1673,11 +1673,13 @@ export class Shell {
             const actionWidgetId = widget.id;
             if (hotspot.role === 'link') {
               let actionOk = false;
-              try {
-                await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
-                actionOk = true;
-              } catch (error) {
-                this.toast(error instanceof Error ? error.message : 'Action failed');
+              if (widget.definition.actions?.some(action => action.id === hotspot.actionId)) {
+                try {
+                  await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
+                  actionOk = true;
+                } catch (error) {
+                  this.toast(error instanceof Error ? error.message : 'Action failed');
+                }
               }
               if (widget.appId && appStore.get(widget.appId)) {
                 closeModal();
