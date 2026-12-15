@@ -448,7 +448,8 @@ export async function runTool(
       const frames = parseJsonArg<SvgTemplateFrame[]>(args.frames_json ?? args.frames, 'frames_json');
       const actions = parseJsonArg<SvgTemplateActionDefinition[]>(args.actions_json ?? args.actions, 'actions_json');
       const timers = parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json');
-      const state = parseStateArg(args.state_json ?? args.state, true)!;
+      const rawState = args.state_json !== undefined ? args.state_json : args.state;
+      const state = parseStateArg(rawState, true)!;
       const rawErrors = findRawSvgSecurityErrors({
         svg: args.svg,
         frames,
@@ -528,7 +529,8 @@ export async function runTool(
       const timers = args.timers_json !== undefined || args.timers !== undefined
         ? parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json')
         : existing.definition.timers;
-      const explicitState = hasExplicitState ? parseStateArg(args.state_json ?? args.state, false) : undefined;
+      const rawState = args.state_json !== undefined ? args.state_json : args.state;
+      const explicitState = hasExplicitState ? parseStateArg(rawState, false) : undefined;
       if (hasExplicitState && explicitState === undefined) {
         throw new Error('state_json must be a JSON object.');
       }
@@ -608,10 +610,10 @@ function parseJsonArg<T>(value: unknown, field: string): T | undefined {
 }
 
 function parseStateArg(value: unknown, defaultEmpty: boolean): SvgTemplateState | undefined {
-  if (value === undefined || value === '') {
+  if (value === undefined) {
     return defaultEmpty ? {} : undefined;
   }
-  if (value === null) {
+  if (value === null || (typeof value === 'string' && value.trim() === '')) {
     throw new Error('state_json must be a JSON object.');
   }
   let parsed: unknown = value;

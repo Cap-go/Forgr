@@ -36,6 +36,7 @@ const { widget: widgetCapGroup, resolveAppWidgetId } = await import('../src/apps
 const { runTool } = await import('../src/ai/tools');
 const { peekWidgetLaunch, acknowledgeWidgetLaunch } = await import('../src/widget/sync');
 const { appStore } = await import('../src/apps/store');
+const { widgetHotspotSignature } = await import('../src/ui/widget-sheet');
 
 function cap(name: string) {
   const found = widgetCapGroup.capabilities.find((c) => c.name === name);
@@ -1698,5 +1699,253 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     const gapRecovered = await durableStore.setState('gap-w', { goal: 12 }, true);
     expect(gapRecovered.state.cups).toBe(5);
     expect(gapRecovered.state.goal).toBe(12);
+  });
+
+  test('preserves pending state on metadata update, rolls back failed create/delete, guards unactivated template default, parses quoted SVG attrs, validates empty state args, and hashes hotspot payload', async () => {
+    const validSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="10" y="40">ok</text></svg>';
+
+    // 1) Metadata-only update preserves queued pending state after native recovery
+    localStorage.clear();
+    const memFs1 = createMemoryFs();
+    let failNativeUpdate = false;
+    const stateKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      updateTemplateActivity: async (opts) => {
+        if (failNativeUpdate) throw new Error('native offline');
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const pendingStore = new CustomWidgetStore(memFs1.fs, stateKit);
+    await pendingStore.create({
+      id: 'pending-state-w',
+      name: 'Initial Name',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: true,
+    });
+    failNativeUpdate = true;
+    await pendingStore.setState('pending-state-w', { cups: 6 }, true);
+    expect(pendingStore.require('pending-state-w').state.cups).toBe(6);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'pending-state-w' })).activity?.state.cups).toBe(0);
+
+    failNativeUpdate = false;
+    const renamed = await pendingStore.update('pending-state-w', { name: 'Recovered Name' });
+    expect(renamed.name).toBe('Recovered Name');
+    expect(renamed.state.cups).toBe(6);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'pending-state-w' })).activity?.state.cups).toBe(6);
+
+    // 2) Initial writeFile failure in create() rolls back in-memory insertion & replacement
+    let failCreateWrite = true;
+    const createFs = {
+      ...memFs1.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failCreateWrite) throw new Error('Disk full');
+        return memFs1.fs.writeFile(opts);
+      },
+    };
+    const rollbackStore = new CustomWidgetStore(createFs, CapgoWidgetKit);
+    await expect(rollbackStore.create({
+      id: 'fail-create-w',
+      name: 'Fail Create',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    })).rejects.toThrow('Disk full');
+    expect(rollbackStore.get('fail-create-w')).toBeUndefined();
+    await rollbackStore.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'fail-create-w' })).activity).toBeNull();
+
+    failCreateWrite = false;
+    const retriedCreate = await rollbackStore.create({
+      id: 'fail-create-w',
+      name: 'Fail Create',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+    expect(retriedCreate.state.cups).toBe(2);
+    expect(rollbackStore.list().filter((w) => w.id === 'fail-create-w')).toHaveLength(1);
+
+    failCreateWrite = true;
+    await expect(rollbackStore.create({
+      id: 'fail-create-w',
+      name: 'Should Rollback Replacement',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 9, goal: 8 },
+    })).rejects.toThrow('Disk full');
+    expect(rollbackStore.require('fail-create-w').name).toBe('Fail Create');
+    failCreateWrite = false;
+
+    // 3) Unactivated template widget (activate:false + failed setActive) stays inactive until setActive succeeds
+    localStorage.clear();
+    const tplFs = createMemoryFs();
+    let failActivate = true;
+    const activateKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      updateTemplateActivity: async (opts) => {
+        if (failActivate) throw new Error('activation unavailable');
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const tplStore = new CustomWidgetStore(tplFs.fs, activateKit);
+    const createdTpl = await tplStore.create({
+      id: 'tpl-unactivated',
+      name: 'Starter Fail',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      origin: 'template',
+      activate: false,
+    });
+    expect(tplStore.getActiveId()).toBeNull();
+    await expect(tplStore.setActive(createdTpl.id)).rejects.toThrow('Could not activate');
+    expect(tplStore.getActiveId()).toBeNull();
+
+    const reloadedTplStore = new CustomWidgetStore(tplFs.fs, activateKit);
+    await reloadedTplStore.load();
+    expect(reloadedTplStore.getActiveId()).toBeNull();
+
+    failActivate = false;
+    await tplStore.setActive(createdTpl.id);
+    expect(tplStore.getActiveId()).toBe(createdTpl.id);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: createdTpl.id })).activity?.definition.metadata?.isDefault).toBe(true);
+
+    // Cleared ACTIVE_KEY recovers native default during syncAll()
+    localStorage.removeItem('forgr_active_custom_widget_v1');
+    const recoveredActiveStore = new CustomWidgetStore(tplFs.fs, activateKit);
+    await recoveredActiveStore.syncAll();
+    expect(recoveredActiveStore.getActiveId()).toBe(createdTpl.id);
+
+    // 4) Quote-aware SVG root parsing ignores viewBox inside other attributes and quoted '>'
+    const shadowedSvg = '<svg data-label=\' viewBox="100 100 170 170"\' viewBox="0 0 170 170"></svg>';
+    expect(parseSvgViewBox(shadowedSvg, 360, 170)).toEqual({ minX: 0, minY: 0, width: 170, height: 170 });
+
+    const fakeAttrWithGt = '<svg data-label=\' a>b viewBox="100 100 170 170"\'></svg>';
+    expect(parseSvgViewBox(fakeAttrWithGt, 360, 170)).toEqual({ minX: 0, minY: 0, width: 360, height: 170 });
+    const fixedRoot = ensureSvgRoot(fakeAttrWithGt, 360, 170);
+    expect(fixedRoot).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(fixedRoot).toContain('viewBox="0 0 360 170"');
+    expect(parseSvgViewBox(fixedRoot, 100, 100)).toEqual({ minX: 0, minY: 0, width: 360, height: 170 });
+
+    // 5a) Disk-mode delete persists pending native cleanup to disk file even when localStorage fails
+    localStorage.clear();
+    const delFs = createMemoryFs();
+    let failNativeEnd = true;
+    const delKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      endTemplateActivity: async (opts) => {
+        if (failNativeEnd) throw new Error('native delete offline');
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
+    };
+    const diskDelStore = new CustomWidgetStore(delFs.fs, delKit);
+    await diskDelStore.create({
+      id: 'disk-del-retry',
+      name: 'Disk Delete Retry',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    const lsThrowPending = spyOn(localStorage, 'setItem').mockImplementation((key: string) => {
+      if (key === 'forgr_pending_widget_deletes_v1') throw new Error('QuotaExceededError');
+    });
+    try {
+      await diskDelStore.delete('disk-del-retry');
+    } finally {
+      lsThrowPending.mockRestore();
+    }
+    expect(diskDelStore.get('disk-del-retry')).toBeUndefined();
+    expect(delFs.files.has('mapp/widgets-pending-deletes.json')).toBe(true);
+
+    localStorage.removeItem('forgr_pending_widget_deletes_v1');
+    failNativeEnd = false;
+    const restartedDelStore = new CustomWidgetStore(delFs.fs, delKit);
+    await restartedDelStore.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'disk-del-retry' })).activity?.status).toBe('ended');
+
+    // 5b) Fallback-mode delete rejects & rolls back if pending delete persistence fails
+    const fbDelStore = new CustomWidgetStore({
+      readdir: async () => { throw new Error('IndexedDB unavailable'); },
+      readFile: async () => ({ data: '' }),
+      writeFile: async () => ({ uri: 'file://unused' }),
+      rmdir: async () => undefined,
+    }, delKit);
+    await fbDelStore.create({
+      id: 'fb-del-rollback',
+      name: 'Fallback Delete Rollback',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 3, goal: 8 },
+    });
+    failNativeEnd = true;
+    const lsThrowPending2 = spyOn(localStorage, 'setItem').mockImplementation((key: string) => {
+      if (key === 'forgr_pending_widget_deletes_v1') throw new Error('QuotaExceededError');
+    });
+    try {
+      await expect(fbDelStore.delete('fb-del-rollback')).rejects.toThrow('QuotaExceededError');
+      expect(fbDelStore.get('fb-del-rollback')?.name).toBe('Fallback Delete Rollback');
+      expect(localStorage.getItem('forgr_custom_widgets_v1')).toContain('fb-del-rollback');
+    } finally {
+      lsThrowPending2.mockRestore();
+      failNativeEnd = false;
+    }
+
+    // 6) create_widget and update_widget reject null, empty string, and whitespace state args
+    localStorage.clear();
+    customWidgetStore.resetMemoryOnly();
+    const emptyDefaultCreated = JSON.parse(await runTool('create_widget', {
+      name: 'Omitted State',
+      size: 'small',
+      svg: validSvg,
+    }, { openApp: async () => undefined, settle: async () => undefined })) as { id: string };
+    expect(customWidgetStore.require(emptyDefaultCreated.id).state).toEqual({});
+
+    for (const badArgs of [
+      { state_json: null },
+      { state: null },
+      { state_json: '' },
+      { state_json: '   ' },
+    ]) {
+      await expect(runTool('create_widget', {
+        name: 'Reject State',
+        size: 'small',
+        svg: validSvg,
+        ...badArgs,
+      }, { openApp: async () => undefined, settle: async () => undefined })).rejects.toThrow('JSON object');
+
+      await expect(runTool('update_widget', {
+        id: emptyDefaultCreated.id,
+        ...badArgs,
+      }, { openApp: async () => undefined, settle: async () => undefined })).rejects.toThrow('JSON object');
+    }
+
+    // 7) widgetHotspotSignature reflects hotspot payload changes across timer frames
+    const frameA = {
+      surface: 'homeScreen' as const,
+      activityId: 'sig-w',
+      templateId: 'sig-tpl',
+      status: 'active' as const,
+      revision: 1,
+      updatedAt: 1,
+      width: 170,
+      height: 170,
+      svg: validSvg,
+      hotspots: [{ id: 'tap', actionId: 'step', x: 0, y: 0, width: 170, height: 170, payload: { step: 1 } }],
+    };
+    const frameB = {
+      surface: 'homeScreen' as const,
+      activityId: 'sig-w',
+      templateId: 'sig-tpl',
+      status: 'active' as const,
+      revision: 1,
+      updatedAt: 1,
+      width: 170,
+      height: 170,
+      svg: validSvg,
+      hotspots: [{ id: 'tap', actionId: 'step', x: 0, y: 0, width: 170, height: 170, payload: { step: 2 } }],
+    };
+    expect(widgetHotspotSignature(frameA)).not.toBe(widgetHotspotSignature(frameB));
   });
 });

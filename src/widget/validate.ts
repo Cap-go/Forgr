@@ -68,19 +68,121 @@ export function sanitizeSvgMarkup(svg: string): string {
     .trim();
 }
 
+interface ParsedSvgRootTag {
+  attrs: Map<string, string>;
+  insertIndex: number;
+}
+
+function isSvgWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+/** Parses the root `<svg ...>` tag attributes using a quote-aware scanner. */
+function parseSvgRootTag(svg: string): ParsedSvgRootTag | null {
+  let pos = 0;
+  let tagStart = -1;
+  while (pos < svg.length) {
+    if (svg.startsWith('<!--', pos)) {
+      const commentEnd = svg.indexOf('-->', pos + 4);
+      if (commentEnd < 0) return null;
+      pos = commentEnd + 3;
+      continue;
+    }
+    if (svg[pos] === '<' && svg.slice(pos, pos + 4).toLowerCase() === '<svg') {
+      const next = svg[pos + 4] ?? '';
+      if (!next || isSvgWhitespace(next) || next === '>' || next === '/') {
+        tagStart = pos + 4;
+        break;
+      }
+    }
+    pos += 1;
+  }
+  if (tagStart < 0) return null;
+
+  const attrs = new Map<string, string>();
+  let idx = tagStart;
+  while (idx < svg.length) {
+    while (idx < svg.length && isSvgWhitespace(svg[idx])) idx += 1;
+    if (idx >= svg.length) return null;
+
+    const ch = svg[idx];
+    if (ch === '>') {
+      return { attrs, insertIndex: idx };
+    }
+    if (ch === '/') {
+      if (svg[idx + 1] === '>') {
+        return { attrs, insertIndex: idx };
+      }
+      idx += 1;
+      continue;
+    }
+
+    const nameStart = idx;
+    while (
+      idx < svg.length
+      && !isSvgWhitespace(svg[idx])
+      && svg[idx] !== '='
+      && svg[idx] !== '>'
+      && svg[idx] !== '/'
+      && svg[idx] !== '"'
+      && svg[idx] !== '\''
+    ) {
+      idx += 1;
+    }
+    if (idx === nameStart) {
+      idx += 1;
+      continue;
+    }
+    const name = svg.slice(nameStart, idx).toLowerCase();
+
+    while (idx < svg.length && isSvgWhitespace(svg[idx])) idx += 1;
+    let value = '';
+    if (svg[idx] === '=') {
+      idx += 1;
+      while (idx < svg.length && isSvgWhitespace(svg[idx])) idx += 1;
+      const quote = svg[idx];
+      if (quote === '"' || quote === '\'') {
+        idx += 1;
+        const valStart = idx;
+        while (idx < svg.length && svg[idx] !== quote) idx += 1;
+        if (idx >= svg.length) return null;
+        value = svg.slice(valStart, idx);
+        idx += 1;
+      } else {
+        const valStart = idx;
+        while (
+          idx < svg.length
+          && !isSvgWhitespace(svg[idx])
+          && svg[idx] !== '>'
+          && !(svg[idx] === '/' && svg[idx + 1] === '>')
+        ) {
+          idx += 1;
+        }
+        value = svg.slice(valStart, idx);
+      }
+    }
+
+    if (!attrs.has(name)) {
+      attrs.set(name, value);
+    }
+  }
+  return null;
+}
+
 export function ensureSvgRoot(svg: string, width: number, height: number): string {
   const trimmed = String(svg ?? '').trim();
   if (!trimmed) return '';
-  return trimmed.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
-    let nextAttrs = attrs;
-    if (!/(?:^|\s)xmlns\s*=/i.test(attrs)) {
-      nextAttrs += ' xmlns="http://www.w3.org/2000/svg"';
-    }
-    if (!/(?:^|\s)viewBox\s*=/i.test(attrs)) {
-      nextAttrs += ` viewBox="0 0 ${width} ${height}"`;
-    }
-    return `<svg${nextAttrs}>`;
-  });
+  const root = parseSvgRootTag(trimmed);
+  if (!root) return trimmed;
+  let additions = '';
+  if (!root.attrs.has('xmlns')) {
+    additions += ' xmlns="http://www.w3.org/2000/svg"';
+  }
+  if (!root.attrs.has('viewbox')) {
+    additions += ` viewBox="0 0 ${width} ${height}"`;
+  }
+  if (!additions) return trimmed;
+  return `${trimmed.slice(0, root.insertIndex)}${additions}${trimmed.slice(root.insertIndex)}`;
 }
 
 export function svgToDataUri(svg: string): string {
@@ -99,11 +201,8 @@ export function parseSvgViewBox(svg: string, fallbackWidth: number, fallbackHeig
   const safeW = Math.max(fallbackWidth, 1);
   const safeH = Math.max(fallbackHeight, 1);
   const fallback: SvgViewBox = { minX: 0, minY: 0, width: safeW, height: safeH };
-  const rootMatch = /<svg\b([^>]*)>/i.exec(String(svg ?? ''));
-  const attrs = rootMatch?.[1];
-  if (!attrs) return fallback;
-  const match = /(?:^|\s)viewBox\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
-  const raw = (match?.[1] ?? match?.[2])?.trim();
+  const root = parseSvgRootTag(String(svg ?? ''));
+  const raw = root?.attrs.get('viewbox')?.trim();
   if (!raw) return fallback;
   const tokens = raw.split(/[\s,]+/);
   if (tokens.length !== 4 || tokens.some((t) => !t)) return fallback;

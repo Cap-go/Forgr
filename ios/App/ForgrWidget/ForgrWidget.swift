@@ -377,30 +377,114 @@ struct ForgrCustomTimelineProvider: AppIntentTimelineProvider {
     }
 }
 
+private func isSvgWhitespace(_ scalar: UnicodeScalar) -> Bool {
+    scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r" || scalar == "\u{000C}"
+}
+
+private func svgRootAttribute(_ name: String, in svg: String) -> String? {
+    let targetName = name.lowercased()
+    let scalars = Array(svg.unicodeScalars)
+    let count = scalars.count
+    var pos = 0
+    var tagStart: Int? = nil
+
+    while pos < count {
+        if pos + 3 < count,
+           scalars[pos] == "<", scalars[pos + 1] == "!", scalars[pos + 2] == "-", scalars[pos + 3] == "-" {
+            pos += 4
+            var foundEnd = false
+            while pos + 2 < count {
+                if scalars[pos] == "-", scalars[pos + 1] == "-", scalars[pos + 2] == ">" {
+                    pos += 3
+                    foundEnd = true
+                    break
+                }
+                pos += 1
+            }
+            if !foundEnd { return nil }
+            continue
+        }
+        if pos + 3 < count,
+           scalars[pos] == "<",
+           (scalars[pos + 1] == "s" || scalars[pos + 1] == "S"),
+           (scalars[pos + 2] == "v" || scalars[pos + 2] == "V"),
+           (scalars[pos + 3] == "g" || scalars[pos + 3] == "G") {
+            let nextIdx = pos + 4
+            if nextIdx >= count || isSvgWhitespace(scalars[nextIdx]) || scalars[nextIdx] == ">" || scalars[nextIdx] == "/" {
+                tagStart = nextIdx
+                break
+            }
+        }
+        pos += 1
+    }
+
+    guard var idx = tagStart else { return nil }
+    while idx < count {
+        while idx < count, isSvgWhitespace(scalars[idx]) { idx += 1 }
+        if idx >= count { return nil }
+
+        let ch = scalars[idx]
+        if ch == ">" { return nil }
+        if ch == "/" {
+            if idx + 1 < count, scalars[idx + 1] == ">" { return nil }
+            idx += 1
+            continue
+        }
+
+        let nameStart = idx
+        while idx < count,
+              !isSvgWhitespace(scalars[idx]),
+              scalars[idx] != "=",
+              scalars[idx] != ">",
+              scalars[idx] != "/",
+              scalars[idx] != "\"",
+              scalars[idx] != "'" {
+            idx += 1
+        }
+        if idx == nameStart {
+            idx += 1
+            continue
+        }
+        let attrName = String(String.UnicodeScalarView(scalars[nameStart..<idx])).lowercased()
+
+        while idx < count, isSvgWhitespace(scalars[idx]) { idx += 1 }
+        var attrValue = ""
+        if idx < count, scalars[idx] == "=" {
+            idx += 1
+            while idx < count, isSvgWhitespace(scalars[idx]) { idx += 1 }
+            if idx < count, (scalars[idx] == "\"" || scalars[idx] == "'") {
+                let quote = scalars[idx]
+                idx += 1
+                let valStart = idx
+                while idx < count, scalars[idx] != quote { idx += 1 }
+                if idx >= count { return nil }
+                attrValue = String(String.UnicodeScalarView(scalars[valStart..<idx]))
+                idx += 1
+            } else {
+                let valStart = idx
+                while idx < count,
+                      !isSvgWhitespace(scalars[idx]),
+                      scalars[idx] != ">",
+                      !(scalars[idx] == "/" && idx + 1 < count && scalars[idx + 1] == ">") {
+                    idx += 1
+                }
+                attrValue = String(String.UnicodeScalarView(scalars[valStart..<idx]))
+            }
+        }
+
+        if attrName == targetName {
+            return attrValue
+        }
+    }
+    return nil
+}
+
 private func svgViewBox(for layout: CapgoResolvedTemplateLayout) -> CGRect {
     let fallback = CGRect(x: 0, y: 0, width: max(layout.width, 1), height: max(layout.height, 1))
-    let rootPattern = #"<svg\b([^>]*)>"#
-    let viewBoxPattern = #"(?:^|\s)viewBox\s*=\s*(?:"([^"]+)"|'([^']+)')"#
-    guard let rootRegex = try? NSRegularExpression(pattern: rootPattern, options: [.caseInsensitive]),
-          let rootMatch = rootRegex.firstMatch(in: layout.svg, range: NSRange(layout.svg.startIndex..., in: layout.svg)),
-          rootMatch.range(at: 1).location != NSNotFound
+    guard let rawViewBox = svgRootAttribute("viewBox", in: layout.svg)?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+        !rawViewBox.isEmpty
     else {
-        return fallback
-    }
-    let nsString = layout.svg as NSString
-    let attrs = nsString.substring(with: rootMatch.range(at: 1))
-    let nsAttrs = attrs as NSString
-    guard let vbRegex = try? NSRegularExpression(pattern: viewBoxPattern, options: [.caseInsensitive]),
-          let match = vbRegex.firstMatch(in: attrs, range: NSRange(location: 0, length: nsAttrs.length))
-    else {
-        return fallback
-    }
-    let rawViewBox: String
-    if match.range(at: 1).location != NSNotFound {
-        rawViewBox = nsAttrs.substring(with: match.range(at: 1))
-    } else if match.range(at: 2).location != NSNotFound {
-        rawViewBox = nsAttrs.substring(with: match.range(at: 2))
-    } else {
         return fallback
     }
     let tokens = rawViewBox

@@ -36,8 +36,8 @@ import { DEVICE, SECURE_STORE } from '../platform';
 import { customWidgetStore, type CustomWidgetMeta } from '../widget/custom';
 import { loadWidgetConfig, saveWidgetConfig, type WidgetSize } from '../widget/layout';
 import { acknowledgeWidgetLaunch, peekWidgetLaunch, syncWidget } from '../widget/sync';
-import { parseSvgViewBox, svgToDataUri } from '../widget/validate';
-import { buildCustomWidgetsSheet, buildWidgetSettings, buildWidgetsTabs } from './widget-sheet';
+import { svgToDataUri } from '../widget/validate';
+import { buildCustomWidgetsSheet, buildWidgetSettings, buildWidgetsTabs, widgetHotspotSignature } from './widget-sheet';
 import { nativeNavigationState, supportsNativeSidebar } from './native-navigation-state';
 
 const HOME_CHAT = 'home';
@@ -1566,34 +1566,16 @@ export class Shell {
     let renderedTab: 'custom' | 'launcher' | null = null;
     let closeModal = () => undefined;
 
-    const hotspotSignature = (widget: CustomWidgetMeta): string => {
-      const resolved = customWidgetStore.resolvePreview(widget);
-      const vb = parseSvgViewBox(resolved?.svg ?? '', resolved?.width ?? 170, resolved?.height ?? 170);
-      return JSON.stringify({
-        vb,
-        hotspots: (resolved?.hotspots ?? []).map((item) => [
-          item.id,
-          item.actionId,
-          item.role ?? '',
-          item.label ?? '',
-          item.x,
-          item.y,
-          item.width,
-          item.height,
-        ]),
-      });
-    };
-
     const refreshPreviewImage = () => {
       if (activeTab !== 'custom') return;
       const widgets = customWidgetStore.list();
       const selected = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
       if (!selected) return;
-      if (hotspotSignature(selected) !== lastHotspotSignature) {
+      const resolved = customWidgetStore.resolvePreview(selected);
+      if (widgetHotspotSignature(resolved) !== lastHotspotSignature) {
         paint();
         return;
       }
-      const resolved = customWidgetStore.resolvePreview(selected);
       const img = body.querySelector<HTMLImageElement>('.w-svg-img');
       if (img && resolved?.svg) {
         img.src = svgToDataUri(resolved.svg);
@@ -1663,7 +1645,7 @@ export class Shell {
           selectedId = customWidgetStore.getActiveId() ?? widgets[0].id;
         }
         const selectedWidget = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
-        lastHotspotSignature = selectedWidget ? hotspotSignature(selectedWidget) : '';
+        lastHotspotSignature = selectedWidget ? widgetHotspotSignature(customWidgetStore.resolvePreview(selectedWidget)) : '';
         syncTimer(widgets);
 
         body.replaceChildren(buildCustomWidgetsSheet({
