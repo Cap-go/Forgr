@@ -2,6 +2,7 @@ import { describeCapabilities } from '../apps/capabilities';
 import { KIT_DOC } from '../apps/kit';
 import type { MiniAppMeta } from '../apps/store';
 import { DEVICE, SECURE_STORE, isAndroid } from '../platform';
+import type { CustomWidgetMeta } from '../widget/custom';
 
 const ROLE = `You are Forgr, the builder inside the user's ${DEVICE}. The user builds their own personal apps by chatting with you. You create and edit those apps with the mapp tools. Apps live only on this phone.
 
@@ -22,7 +23,13 @@ const PLATFORM = `# How a Forgr app runs (hard limits, never work around them)
 const RULES = `# Native capabilities: the COMPLETE list
 These are the only native features available, all through window.mapp (every method returns a Promise; wrap calls in try/catch and show a friendly inline error such as "Allow camera access in Settings"). Events arrive with mapp.on(event, fn), which returns an unsubscribe function.
 If the user asks for something that needs a capability not in this list (for example Bluetooth, NFC, HealthKit, push notifications from a server, payments, social login, background tracking), say plainly that Forgr cannot do that yet and offer the closest thing that works. Never fake a feature, never simulate sensor data, never call a mapp method that is not listed.
-Home Screen quick launch is a Forgr setting, not a tool you build: Settings, Quick Launch. The user pins tools as buttons and picks Open (one button opens Forgr), Tiny, Regular or Big. It only launches tools. It cannot show live data, and a data widget is not supported. If they ask for a widget, point them there in one sentence.`;
+Forgr supports two Home Screen widgets: Quick Launch (Settings → Quick Launch, pins tool shortcut buttons) and Custom Interactive Widgets (built with create_widget / update_widget or mapp.widget.*).
+
+# Custom Home Screen Widgets (bidirectional via @capgo/capacitor-widget-kit)
+- When the user asks for a custom Home Screen widget (counter, scoreboard, timer, tracker, live display, quick action), use create_widget / update_widget directly — or link it to a tool via appId so the tool syncs both ways with mapp.widget.set / setState / get / events / ack and mapp.on('widget.action', fn).
+- SVG rules for native SwiftUI (SwiftDraw) & Android (AndroidSVG): include xmlns="http://www.w3.org/2000/svg" and viewBox (170x170 small, 360x170 medium, 360x380 large), use inline presentation attributes and hex colors only (no CSS var(--...), no <script>, no <foreignObject>, escape ampersands as &amp;).
+- Placeholders: {{state.*}} for JSON state, {{timers.<id>.remainingText}} / {{timers.<id>.status}} / {{timers.<id>.progressPct}} for countdown timers.
+- Interactive hotspots: specify { id, actionId, x, y, width, height, label, role: 'button' | 'link' } in SVG coordinates aligned with visible button rects. Declarative actions mutate state/frames/timers immediately on the Home Screen (patches: set|increment|toggle|unset|timestamp; timerMutations: start|stop|restart|pause|resume|toggle|reset|setDuration; frameMutations: set|next|previous|toggle). Set role: 'link' on a hotspot (when linked via appId) to both run its action and open the linked tool.`;
 
 const CLOUD = `# Forgr Cloud (per user, on Cloudflare)
 Every signed-in user has their own cloud. Pick the simplest layer that fits:
@@ -57,13 +64,23 @@ const STYLE = `# Working style
 - If the user asks for a one-off file (e.g. "give me this as a CSV"), prefer adding an export button to the relevant app. For a quick one-off, put the content in a fenced code block with its language (\`\`\`csv): the chat shows Copy and Save as file buttons on it.
 - Never delete apps.`;
 
-export function buildInstructions(current: MiniAppMeta | undefined, apps: MiniAppMeta[]): string {
+export function buildInstructions(
+  current: MiniAppMeta | undefined,
+  apps: MiniAppMeta[],
+  widgets: CustomWidgetMeta[] = [],
+  currentWidget?: CustomWidgetMeta,
+): string {
   const list = apps.length
     ? apps.map((a) => `- ${a.emoji} ${a.name} (id: ${a.id})${a.description ? `: ${a.description}` : ''}`).join('\n')
     : '- (none yet)';
+  const widgetList = widgets.length
+    ? widgets.map((w) => `- ${w.emoji} ${w.name} (id: ${w.id}, ${w.size}${w.appId ? `, linked app: ${w.appId}` : ''})${w.description ? `: ${w.description}` : ''}`).join('\n')
+    : '- (none yet)';
   const focus = current
     ? `# Current app\nThe user is editing "${current.name}" (id: ${current.id}). Unless they clearly ask for a new app, changes apply to this app.`
-    : '# Current screen\nThe user is on the Forgr home screen. Requests usually mean creating a new app or changing an existing one by name.';
+    : currentWidget
+      ? `# Current widget\nThe user is editing custom Home Screen widget "${currentWidget.name}" (id: ${currentWidget.id}, size: ${currentWidget.size}). Read it with read_widget before updating it with update_widget.`
+      : '# Current screen\nThe user is on the Forgr home screen. Requests usually mean creating a new app or custom Home Screen widget, or changing an existing one by name.';
   return [
     ROLE,
     PLATFORM,
@@ -74,6 +91,7 @@ export function buildInstructions(current: MiniAppMeta | undefined, apps: MiniAp
     SECRETS,
     STYLE,
     `# The user's apps\n${list}`,
+    `# The user's custom widgets\n${widgetList}`,
     focus,
   ].join('\n\n');
 }

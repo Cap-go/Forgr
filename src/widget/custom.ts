@@ -1,0 +1,596 @@
+import {
+  CapgoWidgetKit,
+  createTemplateActivityRecord,
+  resolveTemplateSurface,
+  type JsonObject,
+  type ResolvedSvgTemplateLayout,
+  type SvgTemplateActionEvent,
+  type SvgTemplateActivityRecord,
+  type SvgTemplateDefinition,
+  type SvgTemplateState,
+  type SvgTemplateTimerState,
+} from '@capgo/capacitor-widget-kit';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
+import { toolUrl, type WidgetSize } from './layout';
+import { normalizeHexColor, normalizeWidgetSize } from './validate';
+
+export const CUSTOM_WIDGET_KIND = 'ForgrCustomWidget';
+
+const WIDGETS_ROOT = 'mapp/widgets';
+const ACTIVE_KEY = 'forgr_active_custom_widget_v1';
+const WEB_FALLBACK_KEY = 'forgr_custom_widgets_v1';
+
+export interface CustomWidgetMeta {
+  id: string;
+  name: string;
+  emoji: string;
+  color: string;
+  description: string;
+  size: WidgetSize;
+  appId?: string;
+  backgroundColor: string;
+  definition: SvgTemplateDefinition;
+  state: SvgTemplateState;
+  timers: Record<string, SvgTemplateTimerState>;
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+  origin?: 'chat' | 'link' | 'app' | 'template';
+}
+
+export interface CreateCustomWidgetInput {
+  id?: string;
+  name: string;
+  emoji?: string;
+  color?: string;
+  description?: string;
+  size?: WidgetSize;
+  appId?: string;
+  backgroundColor?: string;
+  definition: SvgTemplateDefinition;
+  state?: SvgTemplateState;
+  origin?: CustomWidgetMeta['origin'];
+}
+
+export type UpdateCustomWidgetPatch = Partial<
+  Pick<CustomWidgetMeta, 'name' | 'emoji' | 'color' | 'description' | 'size' | 'appId' | 'backgroundColor' | 'definition' | 'state'>
+>;
+
+export function widgetUrl(id: string): string {
+  return `mapp://widget?id=${encodeURIComponent(id)}`;
+}
+
+export function widgetOpenUrl(widget: Pick<CustomWidgetMeta, 'id' | 'appId'>): string {
+  return widget.appId ? toolUrl(widget.appId) : widgetUrl(widget.id);
+}
+
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function newWidgetId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(5));
+  return Array.from(bytes, (b) => b.toString(36).padStart(2, '0')).join('').slice(0, 8);
+}
+
+function widgetPath(id: string): string {
+  return `${WIDGETS_ROOT}/${id}/widget.json`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function mergeJson(base: JsonObject, patch: JsonObject): JsonObject {
+  const out = cloneJson(base);
+  for (const [key, value] of Object.entries(patch)) {
+    const existing = out[key];
+    if (isPlainObject(existing) && isPlainObject(value)) {
+      out[key] = mergeJson(existing as JsonObject, value as JsonObject);
+    } else {
+      out[key] = cloneJson(value);
+    }
+  }
+  return out;
+}
+
+function readLocalPref(key: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalPref(key: string, value: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota / test env issues.
+  }
+}
+
+function isFilesystemUnavailableError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /indexedDB|not implemented|unimplemented|unavailable/i.test(msg);
+}
+
+type Listener = () => void;
+
+/** Stores user-designed interactive Home Screen widgets and keeps them synced both ways with CapgoWidgetKit. */
+export class CustomWidgetStore {
+  private widgets: CustomWidgetMeta[] = [];
+  private loaded = false;
+  private activeId: string | null = readLocalPref(ACTIVE_KEY);
+  private listeners = new Set<Listener>();
+  private useFallbackStorage = false;
+
+  onChange(fn: Listener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(): void {
+    for (const fn of this.listeners) fn();
+  }
+
+  private saveFallbackMap(): void {
+    const map: Record<string, CustomWidgetMeta> = {};
+    for (const widget of this.widgets) map[widget.id] = widget;
+    writeLocalPref(WEB_FALLBACK_KEY, JSON.stringify(map));
+  }
+
+  private loadFallbackMap(): CustomWidgetMeta[] {
+    const raw = readLocalPref(WEB_FALLBACK_KEY);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as Record<string, CustomWidgetMeta>;
+      return Object.values(parsed).filter((item) => item && typeof item.id === 'string');
+    } catch {
+      return [];
+    }
+  }
+
+  private async writeWidgetFile(widget: CustomWidgetMeta): Promise<void> {
+    if (this.useFallbackStorage) {
+      this.saveFallbackMap();
+      return;
+    }
+    try {
+      await Filesystem.writeFile({
+        path: widgetPath(widget.id),
+        data: JSON.stringify(widget, null, 2),
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      });
+    } catch (error) {
+      if (isFilesystemUnavailableError(error)) {
+        this.useFallbackStorage = true;
+        this.saveFallbackMap();
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  private async deleteWidgetDir(id: string): Promise<void> {
+    if (this.useFallbackStorage) {
+      this.saveFallbackMap();
+      return;
+    }
+    try {
+      await Filesystem.rmdir({
+        path: `${WIDGETS_ROOT}/${id}`,
+        directory: Directory.Data,
+        recursive: true,
+      });
+    } catch {
+      // Directory may already be absent.
+    }
+  }
+
+  async load(): Promise<CustomWidgetMeta[]> {
+    if (!this.loaded) {
+      const loaded: CustomWidgetMeta[] = [];
+      let fsOk = false;
+      try {
+        const res = await Filesystem.readdir({ path: WIDGETS_ROOT, directory: Directory.Data });
+        fsOk = true;
+        for (const entry of res.files) {
+          if (entry.type !== 'directory') continue;
+          try {
+            const file = await Filesystem.readFile({
+              path: widgetPath(entry.name),
+              directory: Directory.Data,
+              encoding: Encoding.UTF8,
+            });
+            const text = typeof file.data === 'string' ? file.data : await file.data.text();
+            if (text) loaded.push(JSON.parse(text) as CustomWidgetMeta);
+          } catch {
+            // Skip unreadable widget folder.
+          }
+        }
+      } catch (error) {
+        if (isFilesystemUnavailableError(error)) {
+          this.useFallbackStorage = true;
+        }
+      }
+      this.widgets = fsOk && !this.useFallbackStorage ? loaded : this.loadFallbackMap();
+      this.loaded = true;
+      if (this.activeId && !this.get(this.activeId)) {
+        this.activeId = this.list()[0]?.id ?? null;
+        writeLocalPref(ACTIVE_KEY, this.activeId);
+      } else if (!this.activeId && this.widgets.length) {
+        this.activeId = this.list()[0]?.id ?? null;
+        writeLocalPref(ACTIVE_KEY, this.activeId);
+      }
+    }
+    return this.list();
+  }
+
+  list(): CustomWidgetMeta[] {
+    return [...this.widgets].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  get(id: string): CustomWidgetMeta | undefined {
+    return this.widgets.find((w) => w.id === id);
+  }
+
+  require(id: string): CustomWidgetMeta {
+    const widget = this.get(id);
+    if (!widget) throw new Error(`No widget with id "${id}". Call list_widgets to see ids.`);
+    return widget;
+  }
+
+  forApp(appId: string): CustomWidgetMeta[] {
+    return this.list().filter((w) => w.appId === appId);
+  }
+
+  getActiveId(): string | null {
+    if (this.activeId && this.get(this.activeId)) return this.activeId;
+    const first = this.list()[0]?.id ?? null;
+    if (first !== this.activeId) {
+      this.activeId = first;
+      writeLocalPref(ACTIVE_KEY, first);
+    }
+    return first;
+  }
+
+  private definitionWithMeta(widget: CustomWidgetMeta): SvgTemplateDefinition {
+    const isDefault = this.getActiveId() === widget.id;
+    const metadata: JsonObject = {
+      ...(widget.definition.metadata ?? {}),
+      forgrWidgetId: widget.id,
+      name: widget.name,
+      emoji: widget.emoji,
+      color: widget.color,
+      size: widget.size,
+      appId: widget.appId ?? null,
+      backgroundColor: widget.backgroundColor,
+      isDefault,
+    };
+    return {
+      ...cloneJson(widget.definition),
+      metadata,
+    };
+  }
+
+  private async pushToNative(widget: CustomWidgetMeta): Promise<SvgTemplateActivityRecord | null> {
+    try {
+      const defWithMeta = this.definitionWithMeta(widget);
+      const openUrl = widgetOpenUrl(widget);
+      const existing = await CapgoWidgetKit.getTemplateActivity({ activityId: widget.id }).catch(() => ({ activity: null }));
+      const res = existing.activity && existing.activity.status === 'active'
+        ? await CapgoWidgetKit.updateTemplateActivity({
+            activityId: widget.id,
+            definition: defWithMeta,
+            state: cloneJson(widget.state),
+            openUrl,
+          })
+        : await CapgoWidgetKit.startTemplateWidget({
+            activityId: widget.id,
+            definition: defWithMeta,
+            state: cloneJson(widget.state),
+            openUrl,
+          });
+      await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+      return res.activity ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async syncAll(): Promise<void> {
+    await this.load();
+    for (const widget of this.list()) {
+      await this.pushToNative(widget);
+    }
+  }
+
+  async setActive(id: string): Promise<CustomWidgetMeta> {
+    await this.load();
+    const target = this.require(id);
+    const previousId = this.getActiveId();
+    if (previousId === target.id) return target;
+    this.activeId = target.id;
+    writeLocalPref(ACTIVE_KEY, target.id);
+    if (previousId) {
+      const prev = this.get(previousId);
+      if (prev) {
+        const nativePrev = await this.pushToNative(prev);
+        if (nativePrev) {
+          prev.timers = nativePrev.timers;
+          prev.revision = nativePrev.revision;
+          prev.updatedAt = nativePrev.updatedAt;
+          await this.writeWidgetFile(prev);
+        }
+      }
+    }
+    const nativeTarget = await this.pushToNative(target);
+    if (nativeTarget) {
+      target.timers = nativeTarget.timers;
+      target.revision = nativeTarget.revision;
+      target.updatedAt = nativeTarget.updatedAt;
+      await this.writeWidgetFile(target);
+    }
+    this.emit();
+    return target;
+  }
+
+  async create(input: CreateCustomWidgetInput): Promise<CustomWidgetMeta> {
+    await this.load();
+    const now = Date.now();
+    const id = input.id?.trim() || newWidgetId();
+    const size = normalizeWidgetSize(input.size);
+    const state = cloneJson(input.state ?? {});
+    const definition = cloneJson(input.definition);
+    const previewRecord = createTemplateActivityRecord(definition, state, {
+      activityId: id,
+      openUrl: widgetOpenUrl({ id, appId: input.appId }),
+      updatedAt: now,
+    });
+    const widget: CustomWidgetMeta = {
+      id,
+      name: input.name.trim().slice(0, 40) || 'My Widget',
+      emoji: input.emoji?.trim() || '🧩',
+      color: normalizeHexColor(input.color, '#0a84ff'),
+      description: input.description?.trim() ?? '',
+      size,
+      ...(input.appId ? { appId: input.appId } : {}),
+      backgroundColor: normalizeHexColor(input.backgroundColor, '#1c1c1e'),
+      definition,
+      state: previewRecord.state,
+      timers: previewRecord.timers,
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+      origin: input.origin ?? 'chat',
+    };
+    const existingIdx = this.widgets.findIndex((w) => w.id === widget.id);
+    if (existingIdx >= 0) this.widgets[existingIdx] = widget;
+    else this.widgets.push(widget);
+    if (!this.activeId) {
+      this.activeId = widget.id;
+      writeLocalPref(ACTIVE_KEY, widget.id);
+    }
+    await this.writeWidgetFile(widget);
+    const native = await this.pushToNative(widget);
+    if (native) {
+      widget.timers = native.timers;
+      widget.revision = native.revision;
+      widget.updatedAt = native.updatedAt;
+      await this.writeWidgetFile(widget);
+    }
+    this.emit();
+    return widget;
+  }
+
+  async update(id: string, patch: UpdateCustomWidgetPatch): Promise<CustomWidgetMeta> {
+    await this.load();
+    const widget = this.require(id);
+    if (patch.name !== undefined && patch.name.trim()) widget.name = patch.name.trim().slice(0, 40);
+    if (patch.emoji !== undefined && patch.emoji.trim()) widget.emoji = patch.emoji.trim();
+    if (patch.color !== undefined) widget.color = normalizeHexColor(patch.color, widget.color);
+    if (patch.description !== undefined) widget.description = patch.description.trim();
+    if (patch.size !== undefined) widget.size = normalizeWidgetSize(patch.size, widget.size);
+    if ('appId' in patch) widget.appId = patch.appId || undefined;
+    if (patch.backgroundColor !== undefined) widget.backgroundColor = normalizeHexColor(patch.backgroundColor, widget.backgroundColor);
+    if (patch.definition !== undefined) widget.definition = cloneJson(patch.definition);
+    if (patch.state !== undefined) widget.state = cloneJson(patch.state);
+    widget.updatedAt = Date.now();
+    widget.revision += 1;
+
+    const reconciled = createTemplateActivityRecord(widget.definition, widget.state, {
+      activityId: widget.id,
+      openUrl: widgetOpenUrl(widget),
+      revision: widget.revision,
+      updatedAt: widget.updatedAt,
+      timers: widget.timers,
+    });
+    widget.timers = reconciled.timers;
+    await this.writeWidgetFile(widget);
+
+    const native = await this.pushToNative(widget);
+    if (native) {
+      widget.timers = native.timers;
+      widget.revision = native.revision;
+      widget.updatedAt = native.updatedAt;
+      await this.writeWidgetFile(widget);
+    }
+    this.emit();
+    return widget;
+  }
+
+  async upsert(id: string, input: CreateCustomWidgetInput): Promise<CustomWidgetMeta> {
+    await this.load();
+    const existing = this.get(id);
+    if (!existing) return this.create({ ...input, id });
+    return this.update(id, {
+      name: input.name,
+      emoji: input.emoji,
+      color: input.color,
+      description: input.description,
+      size: input.size,
+      appId: input.appId,
+      backgroundColor: input.backgroundColor,
+      definition: input.definition,
+      ...(input.state !== undefined ? { state: input.state } : {}),
+    });
+  }
+
+  async setState(id: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
+    await this.load();
+    const widget = this.require(id);
+    const nextState = merge ? mergeJson(widget.state, state) : cloneJson(state);
+    return this.update(id, { state: nextState });
+  }
+
+  async performAction(
+    id: string,
+    actionId: string,
+    sourceId?: string,
+    payload?: JsonObject,
+  ): Promise<{ widget: CustomWidgetMeta; event: SvgTemplateActionEvent }> {
+    await this.load();
+    const widget = this.require(id);
+    await this.reconcileFromNative(id);
+
+    const existing = await CapgoWidgetKit.getTemplateActivity({ activityId: id }).catch(() => ({ activity: null }));
+    if (!existing.activity || existing.activity.status !== 'active') {
+      await this.pushToNative(widget);
+    }
+
+    const res = await CapgoWidgetKit.performTemplateAction({
+      activityId: id,
+      actionId,
+      ...(sourceId ? { sourceId } : {}),
+      ...(payload ? { payload } : {}),
+    });
+
+    widget.state = cloneJson(res.activity.state);
+    widget.timers = cloneJson(res.activity.timers);
+    widget.revision = res.activity.revision;
+    widget.updatedAt = res.activity.updatedAt;
+    await this.writeWidgetFile(widget);
+    await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+    this.emit();
+    return { widget, event: res.event };
+  }
+
+  async delete(id: string): Promise<void> {
+    await this.load();
+    const existing = this.get(id);
+    if (!existing) return;
+    this.widgets = this.widgets.filter((w) => w.id !== id);
+    if (this.activeId === id) {
+      const nextActive = this.list()[0]?.id ?? null;
+      this.activeId = nextActive;
+      writeLocalPref(ACTIVE_KEY, nextActive);
+      if (nextActive) {
+        const nextWidget = this.get(nextActive);
+        if (nextWidget) await this.pushToNative(nextWidget);
+      }
+    }
+    await this.deleteWidgetDir(id);
+    try {
+      await CapgoWidgetKit.endTemplateActivity({ activityId: id });
+      await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND });
+    } catch {
+      // Ignore off-device errors.
+    }
+    this.emit();
+  }
+
+  async unlinkApp(appId: string): Promise<void> {
+    await this.load();
+    const linked = this.forApp(appId);
+    for (const widget of linked) {
+      await this.update(widget.id, { appId: undefined });
+    }
+  }
+
+  /** Pulls Home Screen widget mutations back into local store when native state is newer. */
+  async reconcileFromNative(id?: string): Promise<CustomWidgetMeta[]> {
+    await this.load();
+    const changed: CustomWidgetMeta[] = [];
+    try {
+      const records: SvgTemplateActivityRecord[] = id
+        ? []
+        : (await CapgoWidgetKit.listTemplateActivities()).activities;
+
+      if (id) {
+        const single = await CapgoWidgetKit.getTemplateActivity({ activityId: id });
+        if (single.activity) records.push(single.activity);
+      }
+
+      for (const remote of records) {
+        if (remote.status !== 'active') continue;
+        const local = this.get(remote.activityId);
+        if (!local) continue;
+        if (remote.revision > local.revision || remote.updatedAt > local.updatedAt) {
+          local.state = cloneJson(remote.state);
+          local.timers = cloneJson(remote.timers);
+          local.revision = remote.revision;
+          local.updatedAt = remote.updatedAt;
+          await this.writeWidgetFile(local);
+          changed.push(local);
+        }
+      }
+      if (changed.length) this.emit();
+    } catch {
+      // Off-device or unavailable plugin store.
+    }
+    return changed;
+  }
+
+  async listPendingEvents(widgetIds?: string[]): Promise<SvgTemplateActionEvent[]> {
+    try {
+      if (widgetIds && widgetIds.length === 1) {
+        const res = await CapgoWidgetKit.listTemplateEvents({ activityId: widgetIds[0], unacknowledgedOnly: true });
+        return res.events;
+      }
+      const res = await CapgoWidgetKit.listTemplateEvents({ unacknowledgedOnly: true });
+      if (!widgetIds) return res.events;
+      const allowed = new Set(widgetIds);
+      return res.events.filter((e) => allowed.has(e.activityId));
+    } catch {
+      return [];
+    }
+  }
+
+  async acknowledgeEvents(eventIds: string[], activityId?: string): Promise<void> {
+    if (!eventIds.length && !activityId) return;
+    try {
+      await CapgoWidgetKit.acknowledgeTemplateEvents({
+        ...(eventIds.length ? { eventIds } : {}),
+        ...(activityId ? { activityId } : {}),
+      });
+    } catch {
+      // Ignore off-device errors.
+    }
+  }
+
+  resolvePreview(widget: CustomWidgetMeta, nowMs = Date.now()): ResolvedSvgTemplateLayout | null {
+    const record = createTemplateActivityRecord(widget.definition, widget.state, {
+      activityId: widget.id,
+      openUrl: widgetOpenUrl(widget),
+      revision: widget.revision,
+      updatedAt: widget.updatedAt,
+      timers: widget.timers,
+    });
+    return resolveTemplateSurface(record, 'homeScreen', nowMs);
+  }
+
+  /** Used by unit tests to reset in-memory state cleanly. */
+  resetMemoryOnly(): void {
+    this.widgets = [];
+    this.loaded = false;
+    this.activeId = readLocalPref(ACTIVE_KEY);
+    this.useFallbackStorage = true;
+  }
+}
+
+export const customWidgetStore = new CustomWidgetStore();

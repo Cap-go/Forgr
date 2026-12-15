@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { customWidgetStore } from '../widget/custom';
 import { findCapability, type CapabilityContext } from './capabilities';
 import type { MiniAppMeta } from './store';
 
@@ -31,6 +32,8 @@ export class AppBridge {
   private readonly disposers: Array<() => void | Promise<void>> = [];
   private readonly ctx: CapabilityContext;
   private disposed = false;
+  private widgetSubscribed = false;
+  private readonly deliveredWidgetEvents = new Set<string>();
   private readonly onMessage = (event: MessageEvent): void => {
     if (event.source !== this.frame.contentWindow) return;
     void this.handle(event.data as BridgeMessage);
@@ -77,6 +80,13 @@ export class AppBridge {
 
   private async handle(msg: BridgeMessage): Promise<void> {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.__mapp === 'subscribe') {
+      if (msg.name === 'widget.action') {
+        this.widgetSubscribed = true;
+        void this.flushWidgetEvents();
+      }
+      return;
+    }
     if (msg.__mapp === 'gesture') {
       if (msg.name === 'pinch-in') this.host.openSwitcher();
       return;
@@ -96,6 +106,39 @@ export class AppBridge {
     }
   }
 
+  /** Delivers queued Home Screen widget actions to a listening mini app once and acknowledges them. */
+  async flushWidgetEvents(): Promise<void> {
+    if (this.disposed || !this.widgetSubscribed) return;
+    await customWidgetStore.load();
+    const owned = customWidgetStore.forApp(this.app.id);
+    if (!owned.length) return;
+    await customWidgetStore.reconcileFromNative();
+    const pending = await customWidgetStore.listPendingEvents(owned.map((w) => w.id));
+    if (!pending.length || this.disposed) return;
+
+    const sorted = [...pending].sort((a, b) => a.createdAt - b.createdAt);
+    const ackIds: string[] = [];
+    for (const ev of sorted) {
+      if (this.deliveredWidgetEvents.has(ev.eventId)) continue;
+      this.deliveredWidgetEvents.add(ev.eventId);
+      ackIds.push(ev.eventId);
+      this.ctx.emit('widget.action', {
+        eventId: ev.eventId,
+        widgetId: ev.activityId,
+        actionId: ev.actionId,
+        eventName: ev.eventName,
+        sourceId: ev.sourceId,
+        payload: ev.payload ?? null,
+        state: ev.state,
+        timers: ev.timers,
+        createdAt: ev.createdAt,
+      });
+    }
+    if (ackIds.length) {
+      await customWidgetStore.acknowledgeEvents(ackIds);
+    }
+  }
+
   private reply(id: unknown, body: { result?: unknown; error?: string }): void {
     this.frame.contentWindow?.postMessage({ __mapp: 'reply', id, ...body }, '*');
   }
@@ -109,7 +152,7 @@ export class AppBridge {
 }
 
 type BridgeMessage = {
-  __mapp?: 'call' | 'log' | 'gesture' | 'event';
+  __mapp?: 'call' | 'log' | 'gesture' | 'event' | 'subscribe';
   id?: number;
   method?: string;
   args?: unknown;

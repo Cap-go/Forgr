@@ -8,6 +8,20 @@ describe('parseLink', () => {
     expect(parseLink('https://mapp-site.digitalshift-ee.workers.dev/l/build?prompt=Plants&name=Leafy')).toEqual({ action: 'build', prompt: 'Plants', name: 'Leafy' });
     expect(parseLink('https://forgr.ee/l/open?app=Habits')).toEqual({ action: 'open', app: 'Habits' });
     expect(parseLink('mapp://open?app=Habits')).toEqual({ action: 'open', app: 'Habits' });
+    expect(parseLink('mapp://open?app=Habits&widget=w1&action=done&source=btn')).toEqual({
+      action: 'open',
+      app: 'Habits',
+      widget: 'w1',
+      widgetAction: 'done',
+      source: 'btn',
+    });
+    expect(parseLink('mapp://widget?id=w1&action=add&source=plus')).toEqual({
+      action: 'widget',
+      id: 'w1',
+      widgetAction: 'add',
+      source: 'plus',
+    });
+    expect(parseLink('mapp://widget')).toEqual({ action: 'widget' });
     expect(parseLink('mapp://edit?app=Habits&prompt=dark')).toEqual({ action: 'edit', app: 'Habits', prompt: 'dark' });
     expect(parseLink('mapp://join?code=ABCD-EFGH-JKLM-NPQR')).toEqual({ action: 'join', code: 'ABCD-EFGH-JKLM-NPQR' });
     expect(parseLink('mapp://')).toEqual({ action: 'home' });
@@ -28,7 +42,8 @@ describe('link-started runs', () => {
   test('only offer safe tools', () => {
     const names = toolNamespaceFor(ctx).tools.map((t) => t.name);
     expect(names).toContain('create_app');
-    for (const blocked of ['list_apps', 'deploy_function', 'set_secret', 'join_space', 'list_cloud', 'update_app_info']) {
+    expect(names).toContain('create_widget');
+    for (const blocked of ['list_apps', 'list_widgets', 'deploy_function', 'set_secret', 'join_space', 'list_cloud', 'update_app_info']) {
       expect(names).not.toContain(blocked);
     }
   });

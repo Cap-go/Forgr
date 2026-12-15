@@ -1,3 +1,4 @@
+import AppIntents
 import CapgoWidgetKitShared
 import SwiftUI
 import WidgetKit
@@ -205,9 +206,275 @@ struct ForgrToolsView: View {
     }
 }
 
+@available(iOS 17.0, *)
+struct ForgrCustomWidgetEntity: AppEntity, Identifiable, Hashable, Sendable {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Widget"
+    static var defaultQuery = ForgrCustomWidgetQuery()
+
+    let id: String
+    let name: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(name)")
+    }
+}
+
+@available(iOS 17.0, *)
+struct ForgrCustomWidgetQuery: EntityQuery {
+    func entities(for identifiers: [ForgrCustomWidgetEntity.ID]) async throws -> [ForgrCustomWidgetEntity] {
+        let wanted = Set(identifiers)
+        return loadActiveCustomWidgets().filter { wanted.contains($0.id) }
+    }
+
+    func suggestedEntities() async throws -> [ForgrCustomWidgetEntity] {
+        loadActiveCustomWidgets()
+    }
+
+    func defaultResult() async -> ForgrCustomWidgetEntity? {
+        defaultCustomWidgetEntity()
+    }
+}
+
+@available(iOS 17.0, *)
+struct SelectForgrCustomWidgetIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "Choose Custom Widget"
+    static var description = IntentDescription("Pick which Forgr custom widget to display.")
+
+    @Parameter(title: "Widget")
+    var widget: ForgrCustomWidgetEntity?
+
+    init() {}
+
+    init(widget: ForgrCustomWidgetEntity?) {
+        self.widget = widget
+    }
+}
+
+private func customMetadata(for envelope: StoredTemplateActivityEnvelope) -> [String: Any] {
+    guard let definition = try? JSONSerialization.jsonObject(with: envelope.definitionData) as? [String: Any],
+          let meta = definition["metadata"] as? [String: Any]
+    else { return [:] }
+    return meta
+}
+
+private func activeCustomEnvelopes() -> [StoredTemplateActivityEnvelope] {
+    guard let list = try? CapgoTemplateWidgetBridge().listActivities() else { return [] }
+    return list.filter { $0.status == "active" }
+        .sorted { $0.updatedAtMs > $1.updatedAtMs }
+}
+
+@available(iOS 17.0, *)
+private func entity(from envelope: StoredTemplateActivityEnvelope) -> ForgrCustomWidgetEntity {
+    let meta = customMetadata(for: envelope)
+    let name = meta["name"] as? String ?? envelope.templateId
+    let emoji = meta["emoji"] as? String
+    let label = emoji.map { "\($0) \(name)" } ?? name
+    return ForgrCustomWidgetEntity(id: envelope.activityId, name: label)
+}
+
+@available(iOS 17.0, *)
+private func loadActiveCustomWidgets() -> [ForgrCustomWidgetEntity] {
+    activeCustomEnvelopes().map(entity(from:))
+}
+
+@available(iOS 17.0, *)
+private func defaultCustomWidgetEntity() -> ForgrCustomWidgetEntity? {
+    let active = activeCustomEnvelopes()
+    let preferred = active.first { (customMetadata(for: $0)["isDefault"] as? Bool) == true } ?? active.first
+    return preferred.map(entity(from:))
+}
+
+private func resolveEnvelope(for preferredId: String?) -> StoredTemplateActivityEnvelope? {
+    let active = activeCustomEnvelopes()
+    if let preferredId, !preferredId.isEmpty,
+       let match = active.first(where: { $0.activityId == preferredId }) {
+        return match
+    }
+    return active.first { (customMetadata(for: $0)["isDefault"] as? Bool) == true } ?? active.first
+}
+
+struct ForgrCustomWidgetEntry: TimelineEntry, Sendable {
+    let date: Date
+    let layout: CapgoResolvedTemplateLayout?
+    let appId: String
+    let backgroundHex: String
+}
+
+private let customGalleryLayout = CapgoResolvedTemplateLayout(
+    activityId: "gallery-preview",
+    templateId: "water-tracker",
+    surface: .homeScreen,
+    frameId: nil,
+    svg: """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170" font-family="Helvetica Neue, sans-serif">
+      <rect x="0" y="0" width="170" height="170" rx="26" fill="#0a1929" />
+      <text x="16" y="30" fill="#7dd3fc" font-size="11" font-weight="700">HYDRATION</text>
+      <text x="16" y="76" fill="#ffffff" font-size="38" font-weight="700">5</text>
+      <text x="16" y="98" fill="#94a3b8" font-size="12">of 8 cups today</text>
+      <rect x="14" y="120" width="78" height="34" rx="11" fill="#0ea5e9" />
+      <text x="53" y="142" text-anchor="middle" fill="#ffffff" font-size="14" font-weight="700">+1 Cup</text>
+      <rect x="100" y="120" width="56" height="34" rx="11" fill="#1e293b" />
+      <text x="128" y="142" text-anchor="middle" fill="#cbd5e1" font-size="12" font-weight="600">Reset</text>
+    </svg>
+    """,
+    width: 170,
+    height: 170,
+    hotspots: [],
+    openUrl: "mapp://",
+    status: "active",
+    revision: 1,
+    updatedAtMs: 0
+)
+
+@available(iOS 17.0, *)
+struct ForgrCustomTimelineProvider: AppIntentTimelineProvider {
+    typealias Entry = ForgrCustomWidgetEntry
+    typealias Intent = SelectForgrCustomWidgetIntent
+
+    func placeholder(in context: Context) -> ForgrCustomWidgetEntry {
+        ForgrCustomWidgetEntry(date: Date(), layout: customGalleryLayout, appId: "", backgroundHex: "#0a1929")
+    }
+
+    func snapshot(for configuration: SelectForgrCustomWidgetIntent, in context: Context) async -> ForgrCustomWidgetEntry {
+        if let entry = resolveEntry(for: configuration.widget?.id, at: Date()) {
+            return entry
+        }
+        return ForgrCustomWidgetEntry(date: Date(), layout: customGalleryLayout, appId: "", backgroundHex: "#0a1929")
+    }
+
+    func timeline(for configuration: SelectForgrCustomWidgetIntent, in context: Context) async -> Timeline<ForgrCustomWidgetEntry> {
+        let now = Date()
+        guard let envelope = resolveEnvelope(for: configuration.widget?.id) else {
+            let empty = ForgrCustomWidgetEntry(date: now, layout: nil, appId: "", backgroundHex: "#1c1c1e")
+            return Timeline(entries: [empty], policy: .after(now.addingTimeInterval(30 * 60)))
+        }
+
+        let hasRunningTimer = envelope.timers.values.contains { $0.status == "running" }
+        let offsets: [TimeInterval] = hasRunningTimer ? (0..<15).map { TimeInterval($0 * 60) } : [0]
+        let entries = offsets.compactMap { offset -> ForgrCustomWidgetEntry? in
+            resolveEntry(for: envelope.activityId, at: now.addingTimeInterval(offset))
+        }
+        let reloadAfter = hasRunningTimer ? 15 * 60.0 : 30 * 60.0
+        return Timeline(
+            entries: entries.isEmpty ? [ForgrCustomWidgetEntry(date: now, layout: nil, appId: "", backgroundHex: "#1c1c1e")] : entries,
+            policy: .after(now.addingTimeInterval(reloadAfter))
+        )
+    }
+
+    private func resolveEntry(for activityId: String?, at date: Date) -> ForgrCustomWidgetEntry? {
+        guard let envelope = resolveEnvelope(for: activityId) else { return nil }
+        let bridge = CapgoTemplateWidgetBridge()
+        let layout = try? bridge.resolveLayout(activityId: envelope.activityId, surface: .homeScreen, now: date)
+        let meta = customMetadata(for: envelope)
+        return ForgrCustomWidgetEntry(
+            date: date,
+            layout: layout,
+            appId: meta["appId"] as? String ?? "",
+            backgroundHex: meta["backgroundColor"] as? String ?? "#1c1c1e"
+        )
+    }
+}
+
+@available(iOS 17.0, *)
+struct ForgrCustomWidgetView: View {
+    let entry: ForgrCustomWidgetEntry
+
+    var body: some View {
+        Group {
+            if let layout = entry.layout {
+                GeometryReader { proxy in
+                    ZStack(alignment: .topLeading) {
+                        CapgoTemplateSvgView(layout: layout) {
+                            emptyView
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        ForEach(layout.hotspots, id: \.id) { hotspot in
+                            hotspotButton(hotspot, layout: layout)
+                                .frame(
+                                    width: max(1, proxy.size.width * CGFloat(hotspot.width / max(layout.width, 1))),
+                                    height: max(1, proxy.size.height * CGFloat(hotspot.height / max(layout.height, 1)))
+                                )
+                                .position(
+                                    x: proxy.size.width * CGFloat((hotspot.x + hotspot.width / 2) / max(layout.width, 1)),
+                                    y: proxy.size.height * CGFloat((hotspot.y + hotspot.height / 2) / max(layout.height, 1))
+                                )
+                        }
+                    }
+                }
+                .aspectRatio(CGFloat(layout.width / max(layout.height, 1)), contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .widgetURL(layout.openUrl.flatMap(URL.init(string:)))
+            } else {
+                emptyView
+                    .widgetURL(URL(string: "mapp://widget"))
+            }
+        }
+        .containerBackground(tileColor(entry.backgroundHex), for: .widget)
+    }
+
+    @ViewBuilder
+    private func hotspotButton(_ hotspot: CapgoTemplateResolvedHotspot, layout: CapgoResolvedTemplateLayout) -> some View {
+        if hotspot.role == .link {
+            Button(intent: OpenForgrWidgetActionIntent(
+                activityId: layout.activityId,
+                actionId: hotspot.actionId,
+                sourceId: hotspot.id,
+                payloadJSON: hotspot.payloadJSON,
+                appId: entry.appId
+            )) {
+                CapgoTemplateClearHotspotLabel()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(hotspot.label ?? hotspot.actionId))
+        } else {
+            Button(intent: RunForgrWidgetActionIntent(
+                activityId: layout.activityId,
+                actionId: hotspot.actionId,
+                sourceId: hotspot.id,
+                payloadJSON: hotspot.payloadJSON
+            )) {
+                CapgoTemplateClearHotspotLabel()
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(hotspot.label ?? hotspot.actionId))
+        }
+    }
+
+    private var emptyView: some View {
+        VStack(spacing: 4) {
+            Text("Custom Widget")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+            Text("Design one in Forgr")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.65))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+@available(iOS 17.0, *)
+struct ForgrCustomWidget: Widget {
+    var body: some WidgetConfiguration {
+        AppIntentConfiguration(
+            kind: "ForgrCustomWidget",
+            intent: SelectForgrCustomWidgetIntent.self,
+            provider: ForgrCustomTimelineProvider()
+        ) { entry in
+            ForgrCustomWidgetView(entry: entry)
+        }
+        .configurationDisplayName("Custom Widget")
+        .description("Interactive widgets designed in Forgr.")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+        .contentMarginsDisabled()
+    }
+}
+
 @main
 struct ForgrWidgetBundle: WidgetBundle {
     var body: some Widget {
         ForgrToolsWidget()
+        ForgrCustomWidget()
     }
 }

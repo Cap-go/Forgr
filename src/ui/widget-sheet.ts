@@ -1,4 +1,9 @@
 import { h, icon } from './dom';
+import type { SvgTemplateHotspot } from '@capgo/capacitor-widget-kit';
+import type { MiniAppMeta } from '../apps/store';
+import { customWidgetStore, type CustomWidgetMeta } from '../widget/custom';
+import { STARTER_WIDGETS, type StarterWidgetTemplate } from '../widget/templates';
+import { svgToDataUri } from '../widget/validate';
 import {
   buildWidgetState,
   columns,
@@ -109,5 +114,187 @@ export function buildWidgetSettings(options: {
 
   root.append(h('p', { class: 'group-footer' },
     'Touch and hold the Home Screen, tap +, then Forgr. Small, medium and large are all there. Each button opens that tool.'));
+  return root;
+}
+
+export function buildWidgetsTabs(
+  tab: 'custom' | 'launcher',
+  onTab: (next: 'custom' | 'launcher') => void,
+): HTMLElement {
+  const tabs: Array<{ id: 'custom' | 'launcher'; label: string }> = [
+    { id: 'custom', label: 'Custom Widgets' },
+    { id: 'launcher', label: 'Quick Launch' },
+  ];
+  return h('div', { class: 'segment widget-tabs', role: 'tablist', 'aria-label': 'Widget type' },
+    ...tabs.map((item) => h('button', {
+      type: 'button',
+      role: 'tab',
+      class: item.id === tab ? 'on' : '',
+      'aria-selected': item.id === tab ? 'true' : 'false',
+      onclick: () => onTab(item.id),
+    }, item.label)));
+}
+
+export function buildCustomWidgetsSheet(options: {
+  widgets: CustomWidgetMeta[];
+  selectedId: string | null;
+  activeId: string | null;
+  size: WidgetSize;
+  apps: MiniAppMeta[];
+  statusText: string | null;
+  onSelect: (id: string) => void;
+  onSize: (size: WidgetSize) => void;
+  onAction: (widget: CustomWidgetMeta, hotspot: SvgTemplateHotspot) => void;
+  onSetActive: (widget: CustomWidgetMeta) => void;
+  onEdit: (widget: CustomWidgetMeta | null) => void;
+  onOpenApp: (appId: string) => void;
+  onDelete: (widget: CustomWidgetMeta) => void;
+  onInstallTemplate: (template: StarterWidgetTemplate) => void;
+}): HTMLElement {
+  const { widgets, selectedId, activeId, size, apps, statusText } = options;
+  const selected = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
+  const root = h('div', { class: 'widget-settings custom-widgets-sheet' });
+
+  const stage = h('div', { class: 'widget-stage' });
+  const card = h('div', {
+    class: `widget-card ${size} custom-widget-card`,
+    ...(selected ? { style: `background:${selected.backgroundColor}` } : {}),
+  });
+
+  if (selected) {
+    const resolved = customWidgetStore.resolvePreview(selected);
+    const width = Math.max(resolved?.width ?? 170, 1);
+    const height = Math.max(resolved?.height ?? 170, 1);
+    const containerAspect = size === 'medium' ? 338 / 158 : 1;
+    const fitRule = (width / height) >= containerAspect ? 'width:100%' : 'height:100%';
+    const svgBox = h('div', { class: 'w-svg-box', style: `${fitRule};aspect-ratio:${width} / ${height}` });
+    if (resolved?.svg) {
+      svgBox.append(h('img', {
+        class: 'w-svg-img',
+        src: svgToDataUri(resolved.svg),
+        alt: selected.name,
+        draggable: false,
+      }));
+    } else {
+      svgBox.append(h('p', { class: 'w-empty' }, 'Unable to render widget SVG'));
+    }
+    for (const hotspot of resolved?.hotspots ?? []) {
+      const left = `${(hotspot.x / width) * 100}%`;
+      const top = `${(hotspot.y / height) * 100}%`;
+      const hw = `${(hotspot.width / width) * 100}%`;
+      const hh = `${(hotspot.height / height) * 100}%`;
+      svgBox.append(h('button', {
+        type: 'button',
+        class: 'w-hotspot',
+        style: `left:${left};top:${top};width:${hw};height:${hh}`,
+        'aria-label': hotspot.label ?? hotspot.actionId,
+        onclick: () => options.onAction(selected, hotspot),
+      }));
+    }
+    card.append(svgBox);
+  } else {
+    card.append(h('p', { class: 'w-empty' }, 'Pick a template or ask AI to design a widget'));
+  }
+  stage.append(card);
+  if (statusText) stage.append(h('p', { class: 'w-action-status', role: 'status' }, statusText));
+  root.append(stage);
+
+  if (selected) {
+    root.append(
+      h('div', { class: 'segment', role: 'group', 'aria-label': 'Preview size' },
+        ...SIZES.map((item) => h('button', {
+          type: 'button',
+          class: item.id === size ? 'on' : '',
+          'aria-pressed': item.id === size ? 'true' : 'false',
+          onclick: () => options.onSize(item.id),
+        }, item.label))),
+    );
+
+    const isActive = selected.id === activeId;
+    const linkedApp = selected.appId ? apps.find((a) => a.id === selected.appId) : undefined;
+    const actionGroup = h('div', { class: 'group widget-actions-group' },
+      h('button', {
+        type: 'button',
+        class: isActive ? 'row' : 'row accent',
+        onclick: () => { if (!isActive) options.onSetActive(selected); },
+      },
+      h('span', { class: 'row-title' }, isActive ? 'Active on Home Screen' : 'Use on Home Screen'),
+      isActive ? icon('check', 'icon row-icon on') : icon('widget', 'icon row-icon')),
+      h('button', {
+        type: 'button',
+        class: 'row',
+        onclick: () => options.onEdit(selected),
+      },
+      h('span', { class: 'row-title' }, 'Edit with AI'),
+      icon('pencil', 'icon row-icon')),
+      linkedApp
+        ? h('button', {
+            type: 'button',
+            class: 'row',
+            onclick: () => options.onOpenApp(linkedApp.id),
+          },
+          h('span', { class: 'row-title' }, `Open ${linkedApp.name}`),
+          icon('chevron', 'icon row-icon'))
+        : null,
+      h('button', {
+        type: 'button',
+        class: 'row danger',
+        onclick: () => options.onDelete(selected),
+      },
+      h('span', { class: 'row-title' }, 'Delete Widget'),
+      icon('trash', 'icon row-icon')),
+    );
+    root.append(h('div', { class: 'section-label' }, selected.name), actionGroup);
+  }
+
+  root.append(h('div', { class: 'section-label' }, `Your Widgets · ${widgets.length}`));
+  const yourGroup = h('div', { class: 'group' });
+  for (const w of widgets) {
+    const isSelected = selected?.id === w.id;
+    const isActive = w.id === activeId;
+    const linked = w.appId ? apps.find((a) => a.id === w.appId) : undefined;
+    const subParts = [w.size, `rev ${w.revision}`];
+    if (linked) subParts.push(linked.name);
+    if (isActive) subParts.push('Home Screen');
+    yourGroup.append(h('button', {
+      type: 'button',
+      class: 'row',
+      'aria-pressed': isSelected ? 'true' : 'false',
+      onclick: () => options.onSelect(w.id),
+    },
+    h('span', { class: 'tile small', style: `--tile:${w.color}` }, w.emoji),
+    h('div', { class: 'row-body' },
+      h('span', { class: 'row-title' }, w.name),
+      h('span', { class: 'row-sub' }, subParts.join(' · '))),
+    isSelected ? icon('check', 'icon row-icon on') : h('span', { class: 'row-icon' })));
+  }
+  yourGroup.append(h('button', {
+    type: 'button',
+    class: 'row accent',
+    onclick: () => options.onEdit(null),
+  },
+  h('span', { class: 'tile small' }, icon('sparkles')),
+  h('span', { class: 'row-title' }, 'Design a New Widget with AI'),
+  icon('chevron', 'icon row-icon')));
+  root.append(yourGroup);
+
+  root.append(h('div', { class: 'section-label' }, 'Starter Templates'));
+  const templateGroup = h('div', { class: 'group' });
+  for (const tpl of STARTER_WIDGETS) {
+    templateGroup.append(h('button', {
+      type: 'button',
+      class: 'row',
+      onclick: () => options.onInstallTemplate(tpl),
+    },
+    h('span', { class: 'tile small', style: `--tile:${tpl.color}` }, tpl.emoji),
+    h('div', { class: 'row-body' },
+      h('span', { class: 'row-title' }, tpl.name),
+      h('span', { class: 'row-sub' }, tpl.description)),
+    h('span', { class: 'w-pill' }, 'Add')));
+  }
+  root.append(templateGroup);
+
+  root.append(h('p', { class: 'group-footer' },
+    'Touch and hold your Home Screen, tap + → Forgr → Custom Widget. On iPhone, long-press the widget and tap Edit Widget to pick which one appears.'));
   return root;
 }

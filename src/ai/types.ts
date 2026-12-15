@@ -3,6 +3,8 @@ export interface ChatMessage {
   content: string;
   /** Shown as an app card in the chat; content keeps a text summary for the model. */
   card?: { appId: string; version: number; kind: 'created' | 'updated' };
+  /** Shown as a widget preview/open card in the chat. */
+  widgetCard?: { widgetId: string; revision: number; kind: 'created' | 'updated' };
 }
 
 export type ToolOutput = string | Array<

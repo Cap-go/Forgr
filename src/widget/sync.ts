@@ -28,23 +28,28 @@ export async function syncWidget(apps: WidgetApp[]): Promise<void> {
   }
 }
 
-/**
- * Latest tool id a widget button asked to open.
- * `undefined` when nothing is waiting, `''` when the button opens Forgr itself.
- */
-/** Unacknowledged widget open, without consuming it. `appId` is `''` when the button opens Forgr. */
-export async function peekWidgetLaunch(): Promise<{ appId: string; messageIds: string[] } | undefined> {
+/** Unacknowledged widget open, without consuming it. `appId` is `''` when the button opens Forgr or a widget. */
+export async function peekWidgetLaunch(): Promise<{
+  appId: string;
+  widgetId?: string;
+  actionId?: string;
+  sourceId?: string;
+  messageIds: string[];
+} | undefined> {
   try {
     const { messages } = await CapgoWidgetKit.listWidgetMessages({
-      widgetId: WIDGET_ID,
       direction: 'widgetToApp',
       unacknowledgedOnly: true,
     });
     const opens = messages.filter((message) => message.name === 'open').sort((a, b) => a.createdAt - b.createdAt);
     const last = opens.at(-1);
     if (!last) return undefined;
-    const appId = last.payload && typeof last.payload.appId === 'string' ? last.payload.appId : '';
-    return { appId, messageIds: opens.map((message) => message.messageId) };
+    const payload = last.payload ?? {};
+    const appId = typeof payload.appId === 'string' ? payload.appId : '';
+    const widgetId = typeof payload.widgetId === 'string' && payload.widgetId ? payload.widgetId : undefined;
+    const actionId = typeof payload.actionId === 'string' && payload.actionId ? payload.actionId : undefined;
+    const sourceId = typeof payload.sourceId === 'string' && payload.sourceId ? payload.sourceId : undefined;
+    return { appId, widgetId, actionId, sourceId, messageIds: opens.map((message) => message.messageId) };
   } catch {
     return undefined;
   }

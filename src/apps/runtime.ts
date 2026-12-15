@@ -79,6 +79,7 @@ function runtime(manifest: Manifest): void {
     on: (name: string, fn: (data: unknown) => void) => {
       if (!listeners.has(name)) listeners.set(name, new Set());
       listeners.get(name)?.add(fn);
+      if (name === 'widget.action') host.postMessage({ __mapp: 'subscribe', name }, '*');
       return () => listeners.get(name)?.delete(fn);
     },
     capabilities: manifest.map(([name]) => name),

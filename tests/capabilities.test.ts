@@ -45,7 +45,9 @@ describe('capability registry', () => {
     for (const event of CAPABILITY_GROUPS.flatMap((g) => g.capabilities.flatMap((c) => c.events ?? []))) {
       expect(text).toContain(`mapp.on('${event}'`);
     }
-    expect(text.length).toBeLessThan(14000);
+    expect(text).toContain('mapp.widget.set(');
+    expect(text).toContain("mapp.on('widget.action'");
+    expect(text.length).toBeLessThan(15500);
   });
 
   test('unknown capabilities are not found', () => {
