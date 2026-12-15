@@ -1012,11 +1012,28 @@ export class CustomWidgetStore {
   ): Promise<{ widget: CustomWidgetMeta; event: SvgTemplateActionEvent }> {
     await this.load();
     const widget = this.require(safeId);
-    await this.reconcileFromNativeUnlocked(safeId);
-
-    const existing = await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }));
-    if (!existing.activity || existing.activity.status !== 'active') {
-      await this.pushToNative(widget);
+    const pendingIncludeState = this.pendingNativeUpdates.get(safeId);
+    if (pendingIncludeState !== undefined) {
+      const flushed = await this.pushToNative(widget, { includeState: pendingIncludeState });
+      if (!flushed) {
+        throw new Error(`Could not sync pending changes for widget "${widget.name}" before running "${actionId}".`);
+      }
+      if (this.pendingNativeUpdates.delete(safeId)) {
+        this.savePendingNativeUpdates();
+      }
+      if (!pendingIncludeState) {
+        widget.state = cloneJson(flushed.state);
+      }
+      widget.timers = cloneJson(flushed.timers);
+      widget.revision = flushed.revision;
+      widget.updatedAt = flushed.updatedAt;
+      await this.writeWidgetFile(widget);
+    } else {
+      await this.reconcileFromNativeUnlocked(safeId);
+      const existing = await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }));
+      if (!existing.activity || existing.activity.status !== 'active') {
+        await this.pushToNative(widget);
+      }
     }
 
     const res = await this.kit.performTemplateAction({
@@ -1046,24 +1063,9 @@ export class CustomWidgetStore {
     const existing = this.get(safeId);
     if (!existing) return;
 
-    const prevWidgets = [...this.widgets];
-    if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
-      await this.deleteWidgetDir(safeId);
-    }
-    this.widgets = this.widgets.filter((w) => w.id !== safeId);
-    if (this.useFallbackStorage) {
-      try {
-        this.saveFallbackMap();
-      } catch (error) {
-        this.widgets = prevWidgets;
-        throw error;
-      }
-    }
-
     let nativeCleaned = false;
     try {
       await this.kit.endTemplateActivity({ activityId: safeId });
-      await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
       nativeCleaned = true;
     } catch {
       try {
@@ -1075,20 +1077,48 @@ export class CustomWidgetStore {
         nativeCleaned = false;
       }
     }
-    if (nativeCleaned) {
-      if (this.pendingNativeDeletes.delete(safeId)) {
-        await this.persistPendingNativeDeletesBestEffort();
-      }
-    } else {
+    if (!nativeCleaned) {
       this.pendingNativeDeletes.add(safeId);
       try {
         await this.persistPendingNativeDeletesStrict();
       } catch (persistError) {
         this.pendingNativeDeletes.delete(safeId);
-        this.widgets = prevWidgets;
-        await this.writeWidgetFile(existing).catch(() => undefined);
         throw persistError;
       }
+    }
+
+    const prevWidgets = [...this.widgets];
+    try {
+      if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
+        await this.deleteWidgetDir(safeId);
+      }
+      this.widgets = this.widgets.filter((w) => w.id !== safeId);
+      if (this.useFallbackStorage) {
+        this.saveFallbackMap();
+      }
+    } catch (localError) {
+      this.widgets = prevWidgets;
+      if (!nativeCleaned && this.pendingNativeDeletes.delete(safeId)) {
+        await this.persistPendingNativeDeletesBestEffort();
+      }
+      if (nativeCleaned) {
+        const restored = await this.pushToNative(existing, {
+          includeState: true,
+          isDefault: this.activeId === safeId,
+        });
+        if (!restored) {
+          this.pendingNativeUpdates.set(safeId, true);
+          this.savePendingNativeUpdates();
+        }
+      }
+      throw localError;
+    }
+
+    if (nativeCleaned) {
+      if (this.pendingNativeDeletes.delete(safeId)) {
+        await this.persistPendingNativeDeletesBestEffort();
+      }
+      await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
     }
 
     if (this.pendingNativeUpdates.delete(safeId)) {

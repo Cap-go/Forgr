@@ -1,5 +1,5 @@
 import { h, icon } from './dom';
-import type { ResolvedSvgTemplateLayout, SvgTemplateHotspot } from '@capgo/capacitor-widget-kit';
+import type { SvgTemplateHotspot } from '@capgo/capacitor-widget-kit';
 import type { MiniAppMeta } from '../apps/store';
 import { customWidgetStore, type CustomWidgetMeta } from '../widget/custom';
 import { STARTER_WIDGETS, type StarterWidgetTemplate } from '../widget/templates';
@@ -18,25 +18,6 @@ import {
   type WidgetConfig,
   type WidgetSize,
 } from '../widget/layout';
-
-/** Computes a change-detection key covering viewBox and resolved hotspot geometry, actions, and payloads. */
-export function widgetHotspotSignature(resolved: ResolvedSvgTemplateLayout | null): string {
-  const vb = parseSvgViewBox(resolved?.svg ?? '', resolved?.width ?? 170, resolved?.height ?? 170);
-  return JSON.stringify({
-    vb,
-    hotspots: (resolved?.hotspots ?? []).map((item) => [
-      item.id,
-      item.actionId,
-      item.role ?? '',
-      item.label ?? '',
-      item.payload ?? null,
-      item.x,
-      item.y,
-      item.width,
-      item.height,
-    ]),
-  });
-}
 
 export function buildWidgetSettings(options: {
   apps: WidgetApp[];

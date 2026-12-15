@@ -2,6 +2,7 @@ import {
   createTemplateActivityRecord,
   resolveTemplateSurface,
   type JsonObject,
+  type ResolvedSvgTemplateLayout,
   type SvgTemplateActionDefinition,
   type SvgTemplateDefinition,
   type SvgTemplateFrame,
@@ -211,6 +212,25 @@ export function parseSvgViewBox(svg: string, fallbackWidth: number, fallbackHeig
     return fallback;
   }
   return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };
+}
+
+/** Computes a change-detection key covering viewBox and resolved hotspot geometry, actions, and payloads. */
+export function widgetHotspotSignature(resolved: ResolvedSvgTemplateLayout | null): string {
+  const vb = parseSvgViewBox(resolved?.svg ?? '', resolved?.width ?? 170, resolved?.height ?? 170);
+  return JSON.stringify({
+    vb,
+    hotspots: (resolved?.hotspots ?? []).map((item) => [
+      item.id,
+      item.actionId,
+      item.role ?? '',
+      item.label ?? '',
+      item.payload ?? null,
+      item.x,
+      item.y,
+      item.width,
+      item.height,
+    ]),
+  });
 }
 
 function positiveNumber(value: unknown, fallback: number): number {

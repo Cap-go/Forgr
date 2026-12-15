@@ -29,6 +29,7 @@ const {
   sanitizeSvgMarkup,
   svgToDataUri,
   validateWidgetDefinition,
+  widgetHotspotSignature,
 } = await import('../src/widget/validate');
 const { AppBridge } = await import('../src/apps/bridge');
 const { runtimeSource } = await import('../src/apps/runtime');
@@ -36,7 +37,6 @@ const { widget: widgetCapGroup, resolveAppWidgetId } = await import('../src/apps
 const { runTool } = await import('../src/ai/tools');
 const { peekWidgetLaunch, acknowledgeWidgetLaunch } = await import('../src/widget/sync');
 const { appStore } = await import('../src/apps/store');
-const { widgetHotspotSignature } = await import('../src/ui/widget-sheet');
 
 function cap(name: string) {
   const found = widgetCapGroup.capabilities.find((c) => c.name === name);
@@ -1947,5 +1947,83 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       hotspots: [{ id: 'tap', actionId: 'step', x: 0, y: 0, width: 170, height: 170, payload: { step: 2 } }],
     };
     expect(widgetHotspotSignature(frameA)).not.toBe(widgetHotspotSignature(frameB));
+
+    // 8) performAction flushes queued pending state before executing action and rejects without overwriting when flush fails
+    localStorage.clear();
+    const actionFlushFs = createMemoryFs();
+    let failActionFlush = false;
+    const actionFlushKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      updateTemplateActivity: async (opts) => {
+        if (failActionFlush) throw new Error('native update unavailable');
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const actionFlushStore = new CustomWidgetStore(actionFlushFs.fs, actionFlushKit);
+    await actionFlushStore.create({
+      id: 'flush-act-w',
+      name: 'Flush Before Action',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: true,
+    });
+    failActionFlush = true;
+    await actionFlushStore.setState('flush-act-w', { cups: 10 }, true);
+    expect(actionFlushStore.require('flush-act-w').state.cups).toBe(10);
+
+    await expect(actionFlushStore.performAction('flush-act-w', 'add-cup', 'add-cup')).rejects.toThrow('Could not sync pending changes');
+    expect(actionFlushStore.require('flush-act-w').state.cups).toBe(10);
+
+    failActionFlush = false;
+    const afterFlushAct = await actionFlushStore.performAction('flush-act-w', 'add-cup', 'add-cup');
+    expect(afterFlushAct.widget.state.cups).toBe(11);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'flush-act-w' })).activity?.state.cups).toBe(11);
+    await actionFlushStore.syncAll();
+    expect(actionFlushStore.require('flush-act-w').state.cups).toBe(11);
+
+    // 9) Full-disk delete failure (endTemplateActivity + strict pending-delete persistence fail) leaves disk intact & rmdir uncalled
+    localStorage.clear();
+    const fullDiskMem = createMemoryFs();
+    let failWriteEnospc = false;
+    let rmdirCalls = 0;
+    const fullDiskFs = {
+      ...fullDiskMem.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failWriteEnospc) throw new Error('ENOSPC: no space left on device');
+        return fullDiskMem.fs.writeFile(opts);
+      },
+      rmdir: async (opts: { path: string }) => {
+        rmdirCalls += 1;
+        return fullDiskMem.fs.rmdir(opts);
+      },
+    };
+    failNativeEnd = true;
+    const fullDiskStore = new CustomWidgetStore(fullDiskFs, delKit);
+    await fullDiskStore.create({
+      id: 'enospc-del-w',
+      name: 'Full Disk Widget',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+    failWriteEnospc = true;
+    const lsThrowEnospc = spyOn(localStorage, 'setItem').mockImplementation((key: string) => {
+      if (key === 'forgr_pending_widget_deletes_v1') throw new Error('QuotaExceededError');
+    });
+    try {
+      await expect(fullDiskStore.delete('enospc-del-w')).rejects.toThrow('ENOSPC');
+      expect(rmdirCalls).toBe(0);
+      expect(fullDiskMem.files.has('mapp/widgets/enospc-del-w/widget.json')).toBe(true);
+      expect(fullDiskStore.get('enospc-del-w')?.name).toBe('Full Disk Widget');
+    } finally {
+      lsThrowEnospc.mockRestore();
+      failWriteEnospc = false;
+      failNativeEnd = false;
+    }
+
+    const restartedAfterFullDisk = new CustomWidgetStore(fullDiskFs, delKit);
+    await restartedAfterFullDisk.load();
+    expect(restartedAfterFullDisk.get('enospc-del-w')?.name).toBe('Full Disk Widget');
   });
 });

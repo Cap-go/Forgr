@@ -36,8 +36,8 @@ import { DEVICE, SECURE_STORE } from '../platform';
 import { customWidgetStore, type CustomWidgetMeta } from '../widget/custom';
 import { loadWidgetConfig, saveWidgetConfig, type WidgetSize } from '../widget/layout';
 import { acknowledgeWidgetLaunch, peekWidgetLaunch, syncWidget } from '../widget/sync';
-import { svgToDataUri } from '../widget/validate';
-import { buildCustomWidgetsSheet, buildWidgetSettings, buildWidgetsTabs, widgetHotspotSignature } from './widget-sheet';
+import { svgToDataUri, widgetHotspotSignature } from '../widget/validate';
+import { buildCustomWidgetsSheet, buildWidgetSettings, buildWidgetsTabs } from './widget-sheet';
 import { nativeNavigationState, supportsNativeSidebar } from './native-navigation-state';
 
 const HOME_CHAT = 'home';
