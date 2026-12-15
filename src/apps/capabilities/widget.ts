@@ -7,7 +7,7 @@ import {
   type SvgTemplateState,
   type SvgTemplateTimerDefinition,
 } from '@capgo/capacitor-widget-kit';
-import { customWidgetStore } from '../../widget/custom';
+import { assertSafeWidgetId, customWidgetStore } from '../../widget/custom';
 import {
   findRawSvgSecurityErrors,
   normalizeHexColor,
@@ -19,20 +19,31 @@ import type { CapabilityContext, CapabilityGroup } from './types';
 import { obj, optStr, str } from './util';
 
 export function resolveAppWidgetId(ctx: CapabilityContext, requestedId?: string): string {
-  const base = `app-${ctx.app.id}`;
+  const base = assertSafeWidgetId(`app-${ctx.app.id}`);
   const trimmed = requestedId?.trim();
-  if (!trimmed) return base;
-  const existing = customWidgetStore.get(trimmed);
-  if (existing && existing.appId !== ctx.app.id) {
-    throw new Error(`Widget "${trimmed}" does not belong to this tool.`);
+  if (!trimmed) {
+    if (customWidgetStore.get(base)) return base;
+    const linked = customWidgetStore.forApp(ctx.app.id);
+    if (linked.length) return assertSafeWidgetId(linked[0].id);
+    return base;
   }
-  if (trimmed === base || trimmed.startsWith(`${base}-`)) return trimmed;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
+    throw new Error(`Invalid widget id "${trimmed}".`);
+  }
+  const existing = customWidgetStore.get(trimmed);
+  if (existing) {
+    if (existing.appId !== ctx.app.id) {
+      throw new Error(`Widget "${trimmed}" does not belong to this tool.`);
+    }
+    return assertSafeWidgetId(existing.id);
+  }
+  if (trimmed === base || trimmed.startsWith(`${base}-`)) return assertSafeWidgetId(trimmed);
   const slug = trimmed
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 32);
-  return slug ? `${base}-${slug}` : base;
+  return assertSafeWidgetId(slug ? `${base}-${slug}` : base);
 }
 
 function ownedWidgetOrNull(ctx: CapabilityContext, id: string) {
@@ -56,12 +67,18 @@ export const widget: CapabilityGroup = {
       run: async (args, ctx) => {
         await customWidgetStore.load();
         const id = resolveAppWidgetId(ctx, optStr(args, 'id'));
-        const existing = ownedWidgetOrNull(ctx, id);
+        const existingBefore = ownedWidgetOrNull(ctx, id);
         const rawErrors = findRawSvgSecurityErrors({
           svg: args.svg,
           frames: args.frames,
         });
         if (rawErrors.length) throw new Error(rawErrors.join(' '));
+
+        const hasExplicitState = Boolean(args.state && typeof args.state === 'object' && !Array.isArray(args.state));
+        if (existingBefore && !hasExplicitState) {
+          await customWidgetStore.reconcileFromNative(id);
+        }
+        const existing = ownedWidgetOrNull(ctx, id);
 
         const size = normalizeWidgetSize(args.size, existing?.size ?? 'medium');
         const definition = normalizeWidgetInput({
@@ -77,10 +94,8 @@ export const widget: CapabilityGroup = {
           actions: Array.isArray(args.actions) ? (args.actions as SvgTemplateActionDefinition[]) : existing?.definition.actions,
           timers: Array.isArray(args.timers) ? (args.timers as SvgTemplateTimerDefinition[]) : existing?.definition.timers,
         });
-        const state = (args.state && typeof args.state === 'object' && !Array.isArray(args.state))
-          ? (args.state as SvgTemplateState)
-          : (existing?.state ?? {});
-        const check = validateWidgetDefinition(definition, state);
+        const validationState = hasExplicitState ? (args.state as SvgTemplateState) : (existing?.state ?? {});
+        const check = validateWidgetDefinition(definition, validationState);
         if (!check.valid) throw new Error(check.errors.join(' '));
 
         const saved = await customWidgetStore.upsert(id, {
@@ -91,8 +106,8 @@ export const widget: CapabilityGroup = {
           appId: ctx.app.id,
           backgroundColor: normalizeHexColor(args.backgroundColor, existing?.backgroundColor ?? '#1c1c1e'),
           definition,
-          state,
-          origin: 'app',
+          ...(hasExplicitState ? { state: args.state as SvgTemplateState } : {}),
+          origin: existing?.origin ?? 'app',
         });
         return {
           id: saved.id,

@@ -861,6 +861,12 @@ h5.md-h, h6.md-h { font-size: calc(15rem / 17); color: var(--secondary); }
   background: transparent;
   transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
+.w-hotspot:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+  box-shadow: 0 0 0 4px rgba(0, 0, 0, 0.72), inset 0 0 0 1px rgba(0, 0, 0, 0.55);
+  background: rgba(255, 255, 255, 0.14);
+}
 .w-hotspot:active { background: rgba(255, 255, 255, 0.18); transform: scale(0.97); }
 .w-action-status {
   margin: 10px 0 0; font-size: calc(12rem / 17); font-weight: 500;

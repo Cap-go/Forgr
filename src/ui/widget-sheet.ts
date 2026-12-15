@@ -66,6 +66,7 @@ export function buildWidgetSettings(options: {
     h('div', { class: 'segment', role: 'group', 'aria-label': 'Widget size' },
       ...SIZES.map((item) => h('button', {
         type: 'button',
+        'data-focus-key': `launcher-size:${item.id}`,
         class: item.id === size ? 'on' : '',
         'aria-pressed': item.id === size ? 'true' : 'false',
         onclick: () => options.onSize(item.id),
@@ -73,6 +74,7 @@ export function buildWidgetSettings(options: {
     h('div', { class: 'segment layout', role: 'group', 'aria-label': 'Button layout' },
       ...LAYOUTS.map((item) => h('button', {
         type: 'button',
+        'data-focus-key': `launcher-layout:${item.id}`,
         class: item.id === config.layout ? 'on' : '',
         'aria-pressed': item.id === config.layout ? 'true' : 'false',
         onclick: () => options.onConfig(setWidgetLayout(config, item.id)),
@@ -99,6 +101,7 @@ export function buildWidgetSettings(options: {
       group.append(h('button', {
         class: 'row',
         type: 'button',
+        'data-focus-key': `launcher-pin:${app.id}`,
         'aria-pressed': on ? 'true' : 'false',
         onclick: () => {
           const next = toggleWidgetTool(config, apps, app.id);
@@ -129,6 +132,7 @@ export function buildWidgetsTabs(
     ...tabs.map((item) => h('button', {
       type: 'button',
       role: 'tab',
+      'data-focus-key': `tab:${item.id}`,
       class: item.id === tab ? 'on' : '',
       'aria-selected': item.id === tab ? 'true' : 'false',
       onclick: () => onTab(item.id),
@@ -186,6 +190,7 @@ export function buildCustomWidgetsSheet(options: {
       svgBox.append(h('button', {
         type: 'button',
         class: 'w-hotspot',
+        'data-focus-key': `hotspot:${selected.id}:${hotspot.id}`,
         style: `left:${left};top:${top};width:${hw};height:${hh}`,
         'aria-label': hotspot.label ?? hotspot.actionId,
         onclick: () => options.onAction(selected, hotspot),
@@ -204,6 +209,7 @@ export function buildCustomWidgetsSheet(options: {
       h('div', { class: 'segment', role: 'group', 'aria-label': 'Preview size' },
         ...SIZES.map((item) => h('button', {
           type: 'button',
+          'data-focus-key': `custom-size:${item.id}`,
           class: item.id === size ? 'on' : '',
           'aria-pressed': item.id === size ? 'true' : 'false',
           onclick: () => options.onSize(item.id),
@@ -215,6 +221,7 @@ export function buildCustomWidgetsSheet(options: {
     const actionGroup = h('div', { class: 'group widget-actions-group' },
       h('button', {
         type: 'button',
+        'data-focus-key': 'action:active',
         class: isActive ? 'row' : 'row accent',
         onclick: () => { if (!isActive) options.onSetActive(selected); },
       },
@@ -222,6 +229,7 @@ export function buildCustomWidgetsSheet(options: {
       isActive ? icon('check', 'icon row-icon on') : icon('widget', 'icon row-icon')),
       h('button', {
         type: 'button',
+        'data-focus-key': 'action:edit',
         class: 'row',
         onclick: () => options.onEdit(selected),
       },
@@ -230,6 +238,7 @@ export function buildCustomWidgetsSheet(options: {
       linkedApp
         ? h('button', {
             type: 'button',
+            'data-focus-key': 'action:open-app',
             class: 'row',
             onclick: () => options.onOpenApp(linkedApp.id),
           },
@@ -238,6 +247,7 @@ export function buildCustomWidgetsSheet(options: {
         : null,
       h('button', {
         type: 'button',
+        'data-focus-key': 'action:delete',
         class: 'row danger',
         onclick: () => options.onDelete(selected),
       },
@@ -259,6 +269,7 @@ export function buildCustomWidgetsSheet(options: {
     yourGroup.append(h('button', {
       type: 'button',
       class: 'row',
+      'data-focus-key': `select:${w.id}`,
       'aria-pressed': isSelected ? 'true' : 'false',
       onclick: () => options.onSelect(w.id),
     },
@@ -270,6 +281,7 @@ export function buildCustomWidgetsSheet(options: {
   }
   yourGroup.append(h('button', {
     type: 'button',
+    'data-focus-key': 'action:new-widget',
     class: 'row accent',
     onclick: () => options.onEdit(null),
   },
@@ -283,6 +295,7 @@ export function buildCustomWidgetsSheet(options: {
   for (const tpl of STARTER_WIDGETS) {
     templateGroup.append(h('button', {
       type: 'button',
+      'data-focus-key': `template:${tpl.key}`,
       class: 'row',
       onclick: () => options.onInstallTemplate(tpl),
     },

@@ -1,5 +1,6 @@
 package app.capgo.mapp;
 
+import android.app.AlarmManager;
 import android.app.PendingIntent;
 import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProvider;
@@ -18,6 +19,7 @@ import app.capgo.widgetkit.CapgoTemplateActionReceiver;
 import app.capgo.widgetkit.CapgoTemplateSvgBitmapRenderer;
 import app.capgo.widgetkit.CapgoTemplateWidgetBridge;
 import app.capgo.widgetkit.CapgoWidgetKitConstants;
+import java.util.Iterator;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -25,6 +27,9 @@ import org.json.JSONObject;
 public class ForgrCustomWidget extends AppWidgetProvider {
 
     private static final String SURFACE_HOME_SCREEN = "homeScreen";
+    private static final String ACTION_TIMER_TICK = "app.capgo.mapp.ACTION_CUSTOM_WIDGET_TIMER_TICK";
+    private static final int TIMER_ALARM_REQUEST_CODE = 94101;
+    private static final long TIMER_REFRESH_INTERVAL_MS = 30_000L;
     private static final int FALLBACK_WIDTH_PX = 720;
     private static final int FALLBACK_HEIGHT_PX = 360;
     private static final int[] ACTION_BUTTON_IDS = new int[] {
@@ -32,34 +37,62 @@ public class ForgrCustomWidget extends AppWidgetProvider {
         R.id.custom_action_1,
         R.id.custom_action_2,
         R.id.custom_action_3,
+        R.id.custom_action_4,
+        R.id.custom_action_5,
+        R.id.custom_action_6,
+        R.id.custom_action_7,
     };
 
     @Override
     public void onUpdate(Context context, AppWidgetManager manager, int[] appWidgetIds) {
+        long nextTriggerAt = Long.MAX_VALUE;
         for (int appWidgetId : appWidgetIds) {
-            update(context, manager, appWidgetId);
+            long widgetTrigger = update(context, manager, appWidgetId);
+            if (widgetTrigger > 0L && widgetTrigger < nextTriggerAt) {
+                nextTriggerAt = widgetTrigger;
+            }
+        }
+        if (appWidgetIds.length > 0 && nextTriggerAt != Long.MAX_VALUE) {
+            scheduleTimerRefresh(context, nextTriggerAt);
+        } else {
+            cancelTimerRefresh(context);
         }
     }
 
     @Override
     public void onAppWidgetOptionsChanged(Context context, AppWidgetManager manager, int appWidgetId, Bundle newOptions) {
         super.onAppWidgetOptionsChanged(context, manager, appWidgetId, newOptions);
-        update(context, manager, appWidgetId);
+        int[] allIds = manager.getAppWidgetIds(new ComponentName(context, ForgrCustomWidget.class));
+        onUpdate(context, manager, allIds.length > 0 ? allIds : new int[] { appWidgetId });
+    }
+
+    @Override
+    public void onDisabled(Context context) {
+        super.onDisabled(context);
+        cancelTimerRefresh(context);
     }
 
     @Override
     public void onReceive(Context context, Intent intent) {
         super.onReceive(context, intent);
-        if (intent == null || !CapgoWidgetKitConstants.ACTION_TEMPLATE_STORE_CHANGED.equals(intent.getAction())) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (!CapgoWidgetKitConstants.ACTION_TEMPLATE_STORE_CHANGED.equals(action)
+            && !ACTION_TIMER_TICK.equals(action)) {
             return;
         }
         AppWidgetManager manager = AppWidgetManager.getInstance(context);
         int[] ids = manager.getAppWidgetIds(new ComponentName(context, ForgrCustomWidget.class));
+        if (ids.length == 0) {
+            cancelTimerRefresh(context);
+            return;
+        }
         onUpdate(context, manager, ids);
     }
 
-    private void update(Context context, AppWidgetManager manager, int appWidgetId) {
+    private long update(Context context, AppWidgetManager manager, int appWidgetId) {
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.forgr_custom_widget);
+        long nextTriggerAt = 0L;
         try {
             CapgoTemplateWidgetBridge bridge = new CapgoTemplateWidgetBridge(context);
             JSONArray activities = bridge.listActivities();
@@ -67,7 +100,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
             if (activity == null) {
                 renderEmpty(context, views, appWidgetId);
                 manager.updateAppWidget(appWidgetId, views);
-                return;
+                return 0L;
             }
 
             String activityId = activity.optString("activityId", "");
@@ -75,8 +108,10 @@ public class ForgrCustomWidget extends AppWidgetProvider {
             if (layout == null) {
                 renderEmpty(context, views, appWidgetId);
                 manager.updateAppWidget(appWidgetId, views);
-                return;
+                return 0L;
             }
+
+            nextTriggerAt = nextRunningTimerTriggerAt(activity, System.currentTimeMillis());
 
             JSONObject definition = activity.optJSONObject("definition");
             JSONObject metadata = definition != null ? definition.optJSONObject("metadata") : null;
@@ -88,7 +123,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
             if (openUrl.isEmpty()) {
                 openUrl = "mapp://widget?id=" + Uri.encode(activityId);
             }
-            views.setOnClickPendingIntent(R.id.custom_widget_root, launchUrlIntent(context, appWidgetId * 10, openUrl));
+            views.setOnClickPendingIntent(R.id.custom_widget_root, launchUrlIntent(context, appWidgetId * 20, openUrl));
 
             views.setViewVisibility(R.id.custom_widget_empty, View.GONE);
             views.setViewVisibility(R.id.custom_widget_image, View.VISIBLE);
@@ -109,32 +144,36 @@ public class ForgrCustomWidget extends AppWidgetProvider {
 
             JSONArray hotspots = layout.optJSONArray("hotspots");
             int visibleActions = 0;
-            for (int i = 0; i < ACTION_BUTTON_IDS.length; i += 1) {
-                int viewId = ACTION_BUTTON_IDS[i];
-                JSONObject hotspot = hotspots != null ? hotspots.optJSONObject(i) : null;
-                if (hotspot == null) {
-                    views.setViewVisibility(viewId, View.GONE);
-                    continue;
+            if (hotspots != null) {
+                for (int i = 0; i < hotspots.length() && visibleActions < ACTION_BUTTON_IDS.length; i += 1) {
+                    JSONObject hotspot = hotspots.optJSONObject(i);
+                    if (hotspot == null) continue;
+                    String actionId = hotspot.optString("actionId", "");
+                    if (actionId.isEmpty() && !"link".equals(hotspot.optString("role", ""))) {
+                        continue;
+                    }
+                    int viewId = ACTION_BUTTON_IDS[visibleActions];
+                    views.setViewVisibility(viewId, View.VISIBLE);
+                    String label = hotspot.optString("label", "");
+                    views.setTextViewText(viewId, label.isEmpty() ? actionId : label);
+                    views.setOnClickPendingIntent(
+                        viewId,
+                        hotspotIntent(context, appWidgetId, visibleActions + 1, activityId, appId, hotspot)
+                    );
+                    visibleActions += 1;
                 }
-                String actionId = hotspot.optString("actionId", "");
-                if (actionId.isEmpty() && !"link".equals(hotspot.optString("role", ""))) {
-                    views.setViewVisibility(viewId, View.GONE);
-                    continue;
-                }
-                visibleActions += 1;
-                views.setViewVisibility(viewId, View.VISIBLE);
-                String label = hotspot.optString("label", "");
-                views.setTextViewText(viewId, label.isEmpty() ? actionId : label);
-                views.setOnClickPendingIntent(
-                    viewId,
-                    hotspotIntent(context, appWidgetId, i + 1, activityId, appId, hotspot)
-                );
+            }
+            for (int slot = visibleActions; slot < ACTION_BUTTON_IDS.length; slot += 1) {
+                views.setViewVisibility(ACTION_BUTTON_IDS[slot], View.GONE);
             }
             views.setViewVisibility(R.id.custom_widget_actions, visibleActions > 0 ? View.VISIBLE : View.GONE);
+            views.setViewVisibility(R.id.custom_widget_actions_row_2, visibleActions > 4 ? View.VISIBLE : View.GONE);
         } catch (Exception ignored) {
             renderEmpty(context, views, appWidgetId);
+            nextTriggerAt = 0L;
         }
         manager.updateAppWidget(appWidgetId, views);
+        return nextTriggerAt;
     }
 
     private void renderEmpty(Context context, RemoteViews views, int appWidgetId) {
@@ -142,7 +181,55 @@ public class ForgrCustomWidget extends AppWidgetProvider {
         views.setViewVisibility(R.id.custom_widget_empty, View.VISIBLE);
         views.setViewVisibility(R.id.custom_widget_image, View.GONE);
         views.setViewVisibility(R.id.custom_widget_actions, View.GONE);
-        views.setOnClickPendingIntent(R.id.custom_widget_root, launchUrlIntent(context, appWidgetId * 10, "mapp://widget"));
+        views.setViewVisibility(R.id.custom_widget_actions_row_2, View.GONE);
+        views.setOnClickPendingIntent(R.id.custom_widget_root, launchUrlIntent(context, appWidgetId * 20, "mapp://widget"));
+    }
+
+    private static long nextRunningTimerTriggerAt(JSONObject activity, long nowMs) {
+        JSONObject timers = activity.optJSONObject("timers");
+        if (timers == null) return 0L;
+        long earliest = Long.MAX_VALUE;
+        Iterator<String> keys = timers.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            JSONObject timer = timers.optJSONObject(key);
+            if (timer == null || !"running".equals(timer.optString("status"))) continue;
+            long startedAt = timer.optLong("startedAt", 0L);
+            long durationMs = timer.optLong("durationMs", 0L);
+            long baseElapsedMs = Math.max(0L, timer.optLong("elapsedMs", 0L));
+            if (startedAt <= 0L || durationMs <= 0L) continue;
+            long elapsedMs = baseElapsedMs + Math.max(0L, nowMs - startedAt);
+            long remainingMs = durationMs - elapsedMs;
+            if (remainingMs <= 0L) continue;
+            long delayMs = Math.max(1_000L, Math.min(TIMER_REFRESH_INTERVAL_MS, remainingMs + 250L));
+            long triggerAt = nowMs + delayMs;
+            if (triggerAt < earliest) earliest = triggerAt;
+        }
+        return earliest == Long.MAX_VALUE ? 0L : earliest;
+    }
+
+    private static PendingIntent timerTickIntent(Context context) {
+        Intent intent = new Intent(context, ForgrCustomWidget.class).setAction(ACTION_TIMER_TICK);
+        return PendingIntent.getBroadcast(
+            context,
+            TIMER_ALARM_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+    }
+
+    private static void scheduleTimerRefresh(Context context, long triggerAtMillis) {
+        AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager == null) return;
+        PendingIntent pending = timerTickIntent(context);
+        alarmManager.cancel(pending);
+        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC, triggerAtMillis, pending);
+    }
+
+    private static void cancelTimerRefresh(Context context) {
+        AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager == null) return;
+        alarmManager.cancel(timerTickIntent(context));
     }
 
     private static JSONObject selectActiveWidget(JSONArray activities) {
@@ -168,6 +255,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
     ) {
         String actionId = hotspot.optString("actionId", "");
         String sourceId = hotspot.optString("id", "");
+        JSONObject payload = hotspot.optJSONObject("payload");
         if ("link".equals(hotspot.optString("role", ""))) {
             StringBuilder url = new StringBuilder();
             if (appId != null && !appId.isEmpty()) {
@@ -177,7 +265,8 @@ public class ForgrCustomWidget extends AppWidgetProvider {
             }
             if (!actionId.isEmpty()) url.append("&action=").append(Uri.encode(actionId));
             if (!sourceId.isEmpty()) url.append("&source=").append(Uri.encode(sourceId));
-            return launchUrlIntent(context, appWidgetId * 10 + slot, url.toString());
+            if (payload != null) url.append("&payload=").append(Uri.encode(payload.toString()));
+            return launchUrlIntent(context, appWidgetId * 20 + slot, url.toString());
         }
 
         Intent intent = new Intent(context, CapgoTemplateActionReceiver.class)
@@ -187,7 +276,6 @@ public class ForgrCustomWidget extends AppWidgetProvider {
         if (!sourceId.isEmpty()) {
             intent.putExtra(CapgoWidgetKitConstants.EXTRA_SOURCE_ID, sourceId);
         }
-        JSONObject payload = hotspot.optJSONObject("payload");
         if (payload != null) {
             intent.putExtra(CapgoWidgetKitConstants.EXTRA_PAYLOAD_JSON, payload.toString());
         }

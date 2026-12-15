@@ -12,6 +12,8 @@ import {
 } from '@capgo/capacitor-widget-kit';
 import type { WidgetSize } from './layout';
 
+export const MAX_WIDGET_HOTSPOTS = 8;
+
 export const WIDGET_DIMENSIONS: Record<WidgetSize, { width: number; height: number }> = {
   small: { width: 170, height: 170 },
   medium: { width: 360, height: 170 },
@@ -291,6 +293,17 @@ export function validateWidgetDefinition(
   }
 
   const actionIds = new Set((definition.actions ?? []).map((a) => a.id));
+  if ((home.hotspots ?? []).length > MAX_WIDGET_HOTSPOTS) {
+    errors.push(`A widget surface can have at most ${MAX_WIDGET_HOTSPOTS} interactive hotspots (iOS and Android Home Screen limit).`);
+  }
+  for (const frame of frames) {
+    if ((frame.hotspots ?? []).length > MAX_WIDGET_HOTSPOTS) {
+      errors.push(`Frame "${frame.id}" can have at most ${MAX_WIDGET_HOTSPOTS} interactive hotspots (iOS and Android Home Screen limit).`);
+    }
+  }
+  if (resolvedHotspots.length > MAX_WIDGET_HOTSPOTS) {
+    errors.push(`A widget surface can have at most ${MAX_WIDGET_HOTSPOTS} interactive hotspots (iOS and Android Home Screen limit).`);
+  }
   const allHotspots = [
     ...(home.hotspots ?? []),
     ...frames.flatMap((f) => f.hotspots ?? []),

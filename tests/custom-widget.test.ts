@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import {
   CapgoWidgetKit,
   resolveTemplateSurface,
@@ -17,9 +17,10 @@ if (!('localStorage' in globalThis)) {
   };
 }
 
-const { customWidgetStore } = await import('../src/widget/custom');
+const { CustomWidgetStore, customWidgetStore } = await import('../src/widget/custom');
 const { STARTER_WIDGETS } = await import('../src/widget/templates');
 const {
+  MAX_WIDGET_HOTSPOTS,
   findRawSvgSecurityErrors,
   normalizeWidgetInput,
   sanitizeSvgMarkup,
@@ -296,10 +297,10 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
   });
 
   test('AI widget tools and restricted link isolation', async () => {
-    const opened: string[] = [];
+    const opened: Array<{ id: string; explicit?: boolean }> = [];
     const ctx = {
       openApp: async () => undefined,
-      openWidget: async (id: string) => { opened.push(id); },
+      openWidget: async (id: string, explicit?: boolean) => { opened.push({ id, explicit }); },
       settle: async () => undefined,
     };
 
@@ -318,7 +319,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
 
     expect(createdOut.ok).toBe(true);
     expect(createdOut.warnings).toBe('none');
-    expect(opened).toEqual([createdOut.id]);
+    expect(opened).toEqual([{ id: createdOut.id, explicit: false }]);
 
     const listed = JSON.parse(await runTool('list_widgets', {}, ctx)) as Array<{ id: string; name: string }>;
     expect(listed.some((w) => w.id === createdOut.id && w.name === 'Coffee Counter')).toBe(true);
@@ -332,6 +333,17 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
 
     const readBack = JSON.parse(await runTool('read_widget', { id: createdOut.id }, ctx)) as { state: { cups: number } };
     expect(readBack.state.cups).toBe(3);
+
+    // Size-only update preserves existing layout canvas dimensions aligned with SVG viewBox
+    await runTool('update_widget', { id: createdOut.id, size: 'medium' }, ctx);
+    const resized = customWidgetStore.require(createdOut.id);
+    expect(resized.size).toBe('medium');
+    expect(resized.definition.layouts.homeScreen?.width).toBe(170);
+    expect(resized.definition.layouts.homeScreen?.height).toBe(170);
+
+    // Explicit open_widget requests visible preview even while chat sheet is open
+    await runTool('open_widget', { id: createdOut.id }, ctx);
+    expect(opened.at(-1)).toEqual({ id: createdOut.id, explicit: true });
 
     // Restricted link run cannot touch the pre-existing widget, but can create & update its own
     const restrictedCtx = {
@@ -368,5 +380,188 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><rect width="170" height="170"/></svg>',
       state_json: JSON.stringify({}),
     }, restrictedCtx)).rejects.toThrow('only link to an app they created');
+  });
+
+  test('preserves AI-created app-owned widget IDs and blocks path traversal', async () => {
+    const mockApp = makeAppCtx('appHydrate', 'Hydrate').app;
+    const loadAppSpy = spyOn(appStore, 'load').mockResolvedValue([mockApp]);
+    const requireAppSpy = spyOn(appStore, 'require').mockImplementation((id: string) => {
+      if (id === mockApp.id) return mockApp;
+      throw new Error(`No app with id "${id}".`);
+    });
+    const ctxOwner = makeAppCtx(mockApp.id, 'Hydrate');
+    const ctxOther = makeAppCtx('otherApp', 'Other');
+
+    try {
+      const createdOut = JSON.parse(await runTool('create_widget', {
+        name: 'Hydrate AI Widget',
+        emoji: '💧',
+        color: '#0ea5e9',
+        description: 'Linked widget',
+        size: 'small',
+        appId: mockApp.id,
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="16" y="60">{{state.cups}}</text></svg>',
+        hotspots: [{ id: 'add', actionId: 'add', x: 0, y: 0, width: 170, height: 170, label: '+1', role: 'button' }],
+        actions_json: JSON.stringify([{ id: 'add', patches: [{ op: 'increment', path: 'cups', amount: 1 }] }]),
+        state_json: JSON.stringify({ cups: 2 }),
+      }, { openApp: async () => undefined, settle: async () => undefined })) as { id: string };
+
+      // Owning app retains exact AI widget ID rather than app-<appId>-<widgetId>
+      const gotById = (await cap('widget.get').run({ id: createdOut.id }, ctxOwner)) as { id: string; state: { cups: number } };
+      expect(gotById.id).toBe(createdOut.id);
+      expect(gotById.state.cups).toBe(2);
+
+      // Omitting id resolves the app's linked AI widget automatically
+      const gotDefault = (await cap('widget.get').run({}, ctxOwner)) as { id: string };
+      expect(gotDefault.id).toBe(createdOut.id);
+
+      const updatedState = (await cap('widget.setState').run({
+        state: { cups: 5 },
+        opts: { id: createdOut.id, merge: true },
+      }, ctxOwner)) as { id: string; state: { cups: number } };
+      expect(updatedState.id).toBe(createdOut.id);
+      expect(updatedState.state.cups).toBe(5);
+
+      const performed = (await cap('widget.perform').run({
+        actionId: 'add',
+        opts: { id: createdOut.id, sourceId: 'add' },
+      }, ctxOwner)) as { state: { cups: number } };
+      expect(performed.state.cups).toBe(6);
+
+      // Other app cannot touch the AI-created widget ID or use path traversal
+      await expect(cap('widget.get').run({ id: createdOut.id }, ctxOther)).rejects.toThrow('does not belong');
+      await expect(cap('widget.set').run({
+        id: `app-${ctxOther.app.id}-x/../${createdOut.id}`,
+        svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><rect width="170" height="170"/></svg>',
+        state: {},
+      }, ctxOther)).rejects.toThrow('Invalid widget id');
+      await expect(customWidgetStore.create({
+        id: '../escape',
+        name: 'Bad',
+        size: 'small',
+        definition: STARTER_WIDGETS[0].definition,
+        state: {},
+      })).rejects.toThrow('Invalid widget id');
+
+      await cap('widget.remove').run({ id: createdOut.id }, ctxOwner);
+      expect(customWidgetStore.get(createdOut.id)).toBeUndefined();
+    } finally {
+      loadAppSpy.mockRestore();
+      requireAppSpy.mockRestore();
+    }
+  });
+
+  test('preserves live native Home Screen state across syncAll, partial setState, omitted-state set/update_widget, and handles setActive/rmdir failures', async () => {
+    const ctx = makeAppCtx('syncApp', 'Sync Tool');
+    await cap('widget.set').run({
+      name: 'Sync Counter',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="16" y="60">{{state.cups}}</text></svg>',
+      hotspots: [{ id: 'plus', actionId: 'add', x: 0, y: 0, width: 170, height: 170, label: '+1', role: 'button' }],
+      actions: [{ id: 'add', patches: [{ op: 'increment', path: 'cups', amount: 1 }] }],
+      state: { cups: 1, goal: 8 },
+    }, ctx);
+
+    // 1) Home Screen increments 1 -> 2, then syncAll() runs: must preserve native cups=2
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'app-syncApp', actionId: 'add', sourceId: 'plus' });
+    await customWidgetStore.syncAll();
+    expect(customWidgetStore.require('app-syncApp').state.cups).toBe(2);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'app-syncApp' })).activity?.state.cups).toBe(2);
+
+    // 2) Home Screen increments 2 -> 3, then setState({ goal: 12 }, true): must preserve cups=3
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'app-syncApp', actionId: 'add', sourceId: 'plus' });
+    await cap('widget.setState').run({ state: { goal: 12 }, opts: { merge: true } }, ctx);
+    let nativeAfterMerge = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'app-syncApp' })).activity!;
+    expect(nativeAfterMerge.state).toEqual({ cups: 3, goal: 12 });
+
+    // 3) merge: false still replaces full state intentionally
+    await cap('widget.setState').run({ state: { cups: 0 }, opts: { merge: false } }, ctx);
+    nativeAfterMerge = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'app-syncApp' })).activity!;
+    expect(nativeAfterMerge.state).toEqual({ cups: 0 });
+
+    // 4) Home Screen increments 0 -> 1, then mapp.widget.set omits state: must preserve cups=1
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'app-syncApp', actionId: 'add', sourceId: 'plus' });
+    await cap('widget.set').run({
+      name: 'Renamed Sync Counter',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="16" y="60">{{state.cups}}</text></svg>',
+      hotspots: [{ id: 'plus', actionId: 'add', x: 0, y: 0, width: 170, height: 170, label: '+1', role: 'button' }],
+      actions: [{ id: 'add', patches: [{ op: 'increment', path: 'cups', amount: 1 }] }],
+    }, ctx);
+    expect(customWidgetStore.require('app-syncApp').state.cups).toBe(1);
+
+    // 5) Home Screen increments 1 -> 2, then AI update_widget omits state_json: must preserve cups=2
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'app-syncApp', actionId: 'add', sourceId: 'plus' });
+    await runTool('update_widget', { id: 'app-syncApp', name: 'Final Sync Name' }, {
+      openApp: async () => undefined,
+      settle: async () => undefined,
+    });
+    expect(customWidgetStore.require('app-syncApp').state.cups).toBe(2);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'app-syncApp' })).activity?.state.cups).toBe(2);
+
+    // 6) Failed setActive does not commit activeId and remains retryable
+    const second = await customWidgetStore.create({
+      id: 'second-widget',
+      name: 'Second',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    const spyStorage = spyOn(localStorage, 'setItem').mockImplementationOnce(() => {
+      throw new Error('native unavailable');
+    });
+    try {
+      await expect(customWidgetStore.setActive(second.id)).rejects.toThrow('Could not activate');
+      expect(customWidgetStore.getActiveId()).toBe('app-syncApp');
+    } finally {
+      spyStorage.mockRestore();
+    }
+    await customWidgetStore.setActive(second.id);
+    expect(customWidgetStore.getActiveId()).toBe(second.id);
+
+    // 7) Non-ENOENT Filesystem.rmdir failure propagates and leaves widget retryable
+    let rmdirShouldFail = true;
+    let rmdirError: Error = new Error('Permission denied');
+    const mockFs = {
+      readdir: async () => ({ files: [] }),
+      readFile: async () => ({ data: '' }),
+      writeFile: async () => ({ uri: 'file://mock' }),
+      rmdir: async () => {
+        if (rmdirShouldFail) throw rmdirError;
+      },
+    };
+    const isolatedStore = new CustomWidgetStore(mockFs);
+    const fsCreated = await isolatedStore.create({
+      id: 'fs-widget',
+      name: 'FS Widget',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+    });
+    await expect(isolatedStore.delete(fsCreated.id)).rejects.toThrow('Permission denied');
+    expect(isolatedStore.get(fsCreated.id)).toBeDefined();
+
+    // Absent directory error is ignored and allows deletion to finish
+    rmdirError = Object.assign(new Error('Folder does not exist'), { code: 'OS-PLUG-FILE-0008' });
+    await isolatedStore.delete(fsCreated.id);
+    expect(isolatedStore.get(fsCreated.id)).toBeUndefined();
+
+    // 8) Hotspot cap validation enforces MAX_WIDGET_HOTSPOTS across validation
+    const manyHotspots = Array.from({ length: MAX_WIDGET_HOTSPOTS + 1 }, (_, i) => ({
+      id: `h-${i}`,
+      actionId: 'add-cup',
+      x: 0,
+      y: 0,
+      width: 20,
+      height: 20,
+    }));
+    const overLimit = validateWidgetDefinition(normalizeWidgetInput({
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><rect width="170" height="170"/></svg>',
+      hotspots: manyHotspots,
+      actions: STARTER_WIDGETS[0].definition.actions,
+    }), { cups: 0 });
+    expect(overLimit.valid).toBe(false);
+    expect(overLimit.errors.some((e) => e.includes(`at most ${MAX_WIDGET_HOTSPOTS}`))).toBe(true);
   });
 });

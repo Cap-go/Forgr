@@ -50,6 +50,7 @@ export interface CreateCustomWidgetInput {
   definition: SvgTemplateDefinition;
   state?: SvgTemplateState;
   origin?: CustomWidgetMeta['origin'];
+  activate?: boolean;
 }
 
 export type UpdateCustomWidgetPatch = Partial<
@@ -73,8 +74,18 @@ function newWidgetId(): string {
   return Array.from(bytes, (b) => b.toString(36).padStart(2, '0')).join('').slice(0, 8);
 }
 
+const SAFE_WIDGET_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
+
+/** Validates that a widget ID is a single safe path segment without traversal characters. */
+export function assertSafeWidgetId(id: string): string {
+  if (typeof id !== 'string' || !SAFE_WIDGET_ID_RE.test(id)) {
+    throw new Error(`Invalid widget id "${String(id)}": must be 1-96 letters, digits, "-" or "_".`);
+  }
+  return id;
+}
+
 function widgetPath(id: string): string {
-  return `${WIDGETS_ROOT}/${id}/widget.json`;
+  return `${WIDGETS_ROOT}/${assertSafeWidgetId(id)}/widget.json`;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -114,18 +125,37 @@ function writeLocalPref(key: string, value: string | null): void {
 
 function isFilesystemUnavailableError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
-  return /indexedDB|not implemented|unimplemented|unavailable/i.test(msg);
+  return /indexedDB|window is not defined|not implemented|unimplemented|unavailable/i.test(msg);
+}
+
+function isNotFoundError(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code ?? '')
+    : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return code === 'OS-PLUG-FILE-0008'
+    || code === 'ENOENT'
+    || code === 'NOT_FOUND'
+    || /does not exist|not exist|no such file|not found|enoent/i.test(msg);
 }
 
 type Listener = () => void;
+
+export type WidgetFsAdapter = Pick<typeof Filesystem, 'readdir' | 'readFile' | 'writeFile' | 'rmdir'>;
 
 /** Stores user-designed interactive Home Screen widgets and keeps them synced both ways with CapgoWidgetKit. */
 export class CustomWidgetStore {
   private widgets: CustomWidgetMeta[] = [];
   private loaded = false;
   private activeId: string | null = readLocalPref(ACTIVE_KEY);
+  private syncedActiveId: string | null = null;
   private listeners = new Set<Listener>();
   private useFallbackStorage = false;
+  private readonly fs: WidgetFsAdapter;
+
+  constructor(fs: WidgetFsAdapter = Filesystem) {
+    this.fs = fs;
+  }
 
   onChange(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -159,7 +189,7 @@ export class CustomWidgetStore {
       return;
     }
     try {
-      await Filesystem.writeFile({
+      await this.fs.writeFile({
         path: widgetPath(widget.id),
         data: JSON.stringify(widget, null, 2),
         directory: Directory.Data,
@@ -177,18 +207,24 @@ export class CustomWidgetStore {
   }
 
   private async deleteWidgetDir(id: string): Promise<void> {
+    const safeId = assertSafeWidgetId(id);
     if (this.useFallbackStorage) {
       this.saveFallbackMap();
       return;
     }
     try {
-      await Filesystem.rmdir({
-        path: `${WIDGETS_ROOT}/${id}`,
+      await this.fs.rmdir({
+        path: `${WIDGETS_ROOT}/${safeId}`,
         directory: Directory.Data,
         recursive: true,
       });
-    } catch {
-      // Directory may already be absent.
+    } catch (error) {
+      if (isFilesystemUnavailableError(error)) {
+        this.useFallbackStorage = true;
+        this.saveFallbackMap();
+      } else if (!isNotFoundError(error)) {
+        throw error;
+      }
     }
   }
 
@@ -197,12 +233,12 @@ export class CustomWidgetStore {
       const loaded: CustomWidgetMeta[] = [];
       let fsOk = false;
       try {
-        const res = await Filesystem.readdir({ path: WIDGETS_ROOT, directory: Directory.Data });
+        const res = await this.fs.readdir({ path: WIDGETS_ROOT, directory: Directory.Data });
         fsOk = true;
         for (const entry of res.files) {
           if (entry.type !== 'directory') continue;
           try {
-            const file = await Filesystem.readFile({
+            const file = await this.fs.readFile({
               path: widgetPath(entry.name),
               directory: Directory.Data,
               encoding: Encoding.UTF8,
@@ -259,8 +295,8 @@ export class CustomWidgetStore {
     return first;
   }
 
-  private definitionWithMeta(widget: CustomWidgetMeta): SvgTemplateDefinition {
-    const isDefault = this.getActiveId() === widget.id;
+  private definitionWithMeta(widget: CustomWidgetMeta, isDefaultOverride?: boolean): SvgTemplateDefinition {
+    const isDefault = isDefaultOverride ?? (this.getActiveId() === widget.id);
     const metadata: JsonObject = {
       ...(widget.definition.metadata ?? {}),
       forgrWidgetId: widget.id,
@@ -278,24 +314,38 @@ export class CustomWidgetStore {
     };
   }
 
-  private async pushToNative(widget: CustomWidgetMeta): Promise<SvgTemplateActivityRecord | null> {
+  private async pushToNative(
+    widget: CustomWidgetMeta,
+    options?: { includeState?: boolean; createOnly?: boolean; isDefault?: boolean },
+  ): Promise<SvgTemplateActivityRecord | null> {
     try {
-      const defWithMeta = this.definitionWithMeta(widget);
+      const defWithMeta = this.definitionWithMeta(widget, options?.isDefault);
       const openUrl = widgetOpenUrl(widget);
       const existing = await CapgoWidgetKit.getTemplateActivity({ activityId: widget.id }).catch(() => ({ activity: null }));
-      const res = existing.activity && existing.activity.status === 'active'
-        ? await CapgoWidgetKit.updateTemplateActivity({
-            activityId: widget.id,
-            definition: defWithMeta,
-            state: cloneJson(widget.state),
-            openUrl,
-          })
-        : await CapgoWidgetKit.startTemplateWidget({
-            activityId: widget.id,
-            definition: defWithMeta,
-            state: cloneJson(widget.state),
-            openUrl,
-          });
+      if (existing.activity && existing.activity.status === 'active') {
+        if (options?.createOnly) {
+          const defUnchanged = JSON.stringify(existing.activity.definition) === JSON.stringify(defWithMeta);
+          const urlUnchanged = existing.activity.openUrl === openUrl;
+          if (defUnchanged && urlUnchanged) {
+            return existing.activity;
+          }
+        }
+        const res = await CapgoWidgetKit.updateTemplateActivity({
+          activityId: widget.id,
+          definition: defWithMeta,
+          ...(options?.includeState !== false ? { state: cloneJson(widget.state) } : {}),
+          openUrl,
+        });
+        await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+        return res.activity ?? null;
+      }
+
+      const res = await CapgoWidgetKit.startTemplateWidget({
+        activityId: widget.id,
+        definition: defWithMeta,
+        state: cloneJson(widget.state),
+        openUrl,
+      });
       await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
       return res.activity ?? null;
     } catch {
@@ -305,36 +355,60 @@ export class CustomWidgetStore {
 
   async syncAll(): Promise<void> {
     await this.load();
+    await this.reconcileFromNative();
+    const activeId = this.getActiveId();
     for (const widget of this.list()) {
-      await this.pushToNative(widget);
+      const native = await this.pushToNative(widget, {
+        includeState: false,
+        createOnly: true,
+        isDefault: widget.id === activeId,
+      });
+      if (native) {
+        if (native.revision > widget.revision || native.updatedAt > widget.updatedAt) {
+          widget.state = cloneJson(native.state);
+          widget.timers = cloneJson(native.timers);
+          widget.revision = native.revision;
+          widget.updatedAt = native.updatedAt;
+          await this.writeWidgetFile(widget);
+        }
+        if (widget.id === activeId) this.syncedActiveId = activeId;
+      }
     }
   }
 
   async setActive(id: string): Promise<CustomWidgetMeta> {
+    const safeId = assertSafeWidgetId(id);
     await this.load();
-    const target = this.require(id);
+    const target = this.require(safeId);
     const previousId = this.getActiveId();
-    if (previousId === target.id) return target;
+    if (previousId === target.id && this.syncedActiveId === target.id) return target;
+
+    const nativeTarget = await this.pushToNative(target, { includeState: false, isDefault: true });
+    if (!nativeTarget) {
+      throw new Error(`Could not activate widget "${target.name}" on the Home Screen.`);
+    }
+
     this.activeId = target.id;
+    this.syncedActiveId = target.id;
     writeLocalPref(ACTIVE_KEY, target.id);
-    if (previousId) {
+    target.state = cloneJson(nativeTarget.state);
+    target.timers = cloneJson(nativeTarget.timers);
+    target.revision = nativeTarget.revision;
+    target.updatedAt = nativeTarget.updatedAt;
+    await this.writeWidgetFile(target);
+
+    if (previousId && previousId !== target.id) {
       const prev = this.get(previousId);
       if (prev) {
-        const nativePrev = await this.pushToNative(prev);
+        const nativePrev = await this.pushToNative(prev, { includeState: false, isDefault: false });
         if (nativePrev) {
-          prev.timers = nativePrev.timers;
+          prev.state = cloneJson(nativePrev.state);
+          prev.timers = cloneJson(nativePrev.timers);
           prev.revision = nativePrev.revision;
           prev.updatedAt = nativePrev.updatedAt;
           await this.writeWidgetFile(prev);
         }
       }
-    }
-    const nativeTarget = await this.pushToNative(target);
-    if (nativeTarget) {
-      target.timers = nativeTarget.timers;
-      target.revision = nativeTarget.revision;
-      target.updatedAt = nativeTarget.updatedAt;
-      await this.writeWidgetFile(target);
     }
     this.emit();
     return target;
@@ -343,7 +417,7 @@ export class CustomWidgetStore {
   async create(input: CreateCustomWidgetInput): Promise<CustomWidgetMeta> {
     await this.load();
     const now = Date.now();
-    const id = input.id?.trim() || newWidgetId();
+    const id = assertSafeWidgetId(input.id?.trim() || newWidgetId());
     const size = normalizeWidgetSize(input.size);
     const state = cloneJson(input.state ?? {});
     const definition = cloneJson(input.definition);
@@ -369,19 +443,36 @@ export class CustomWidgetStore {
       updatedAt: now,
       origin: input.origin ?? 'chat',
     };
+    const previousId = this.activeId;
+    const shouldActivate = Boolean(input.activate || !previousId);
     const existingIdx = this.widgets.findIndex((w) => w.id === widget.id);
     if (existingIdx >= 0) this.widgets[existingIdx] = widget;
     else this.widgets.push(widget);
-    if (!this.activeId) {
-      this.activeId = widget.id;
-      writeLocalPref(ACTIVE_KEY, widget.id);
-    }
     await this.writeWidgetFile(widget);
-    const native = await this.pushToNative(widget);
+
+    const native = await this.pushToNative(widget, { includeState: true, isDefault: shouldActivate });
     if (native) {
-      widget.timers = native.timers;
+      widget.timers = cloneJson(native.timers);
       widget.revision = native.revision;
       widget.updatedAt = native.updatedAt;
+      if (shouldActivate) {
+        this.activeId = widget.id;
+        this.syncedActiveId = widget.id;
+        writeLocalPref(ACTIVE_KEY, widget.id);
+        if (previousId && previousId !== widget.id) {
+          const prev = this.get(previousId);
+          if (prev) {
+            const nativePrev = await this.pushToNative(prev, { includeState: false, isDefault: false });
+            if (nativePrev) {
+              prev.state = cloneJson(nativePrev.state);
+              prev.timers = cloneJson(nativePrev.timers);
+              prev.revision = nativePrev.revision;
+              prev.updatedAt = nativePrev.updatedAt;
+              await this.writeWidgetFile(prev);
+            }
+          }
+        }
+      }
       await this.writeWidgetFile(widget);
     }
     this.emit();
@@ -389,8 +480,13 @@ export class CustomWidgetStore {
   }
 
   async update(id: string, patch: UpdateCustomWidgetPatch): Promise<CustomWidgetMeta> {
+    const safeId = assertSafeWidgetId(id);
     await this.load();
-    const widget = this.require(id);
+    const hasExplicitState = patch.state !== undefined;
+    if (!hasExplicitState) {
+      await this.reconcileFromNative(safeId);
+    }
+    const widget = this.require(safeId);
     if (patch.name !== undefined && patch.name.trim()) widget.name = patch.name.trim().slice(0, 40);
     if (patch.emoji !== undefined && patch.emoji.trim()) widget.emoji = patch.emoji.trim();
     if (patch.color !== undefined) widget.color = normalizeHexColor(patch.color, widget.color);
@@ -399,7 +495,7 @@ export class CustomWidgetStore {
     if ('appId' in patch) widget.appId = patch.appId || undefined;
     if (patch.backgroundColor !== undefined) widget.backgroundColor = normalizeHexColor(patch.backgroundColor, widget.backgroundColor);
     if (patch.definition !== undefined) widget.definition = cloneJson(patch.definition);
-    if (patch.state !== undefined) widget.state = cloneJson(patch.state);
+    if (hasExplicitState) widget.state = cloneJson(patch.state!);
     widget.updatedAt = Date.now();
     widget.revision += 1;
 
@@ -413,9 +509,12 @@ export class CustomWidgetStore {
     widget.timers = reconciled.timers;
     await this.writeWidgetFile(widget);
 
-    const native = await this.pushToNative(widget);
+    const native = await this.pushToNative(widget, { includeState: hasExplicitState });
     if (native) {
-      widget.timers = native.timers;
+      if (!hasExplicitState) {
+        widget.state = cloneJson(native.state);
+      }
+      widget.timers = cloneJson(native.timers);
       widget.revision = native.revision;
       widget.updatedAt = native.updatedAt;
       await this.writeWidgetFile(widget);
@@ -425,10 +524,11 @@ export class CustomWidgetStore {
   }
 
   async upsert(id: string, input: CreateCustomWidgetInput): Promise<CustomWidgetMeta> {
+    const safeId = assertSafeWidgetId(id);
     await this.load();
-    const existing = this.get(id);
-    if (!existing) return this.create({ ...input, id });
-    return this.update(id, {
+    const existing = this.get(safeId);
+    if (!existing) return this.create({ ...input, id: safeId });
+    return this.update(safeId, {
       name: input.name,
       emoji: input.emoji,
       color: input.color,
@@ -442,10 +542,15 @@ export class CustomWidgetStore {
   }
 
   async setState(id: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
+    const safeId = assertSafeWidgetId(id);
     await this.load();
-    const widget = this.require(id);
-    const nextState = merge ? mergeJson(widget.state, state) : cloneJson(state);
-    return this.update(id, { state: nextState });
+    this.require(safeId);
+    if (merge) {
+      await this.reconcileFromNative(safeId);
+    }
+    const latest = this.require(safeId);
+    const nextState = merge ? mergeJson(latest.state, state) : cloneJson(state);
+    return this.update(safeId, { state: nextState });
   }
 
   async performAction(
@@ -481,22 +586,49 @@ export class CustomWidgetStore {
   }
 
   async delete(id: string): Promise<void> {
+    const safeId = assertSafeWidgetId(id);
     await this.load();
-    const existing = this.get(id);
+    const existing = this.get(safeId);
     if (!existing) return;
-    this.widgets = this.widgets.filter((w) => w.id !== id);
-    if (this.activeId === id) {
+
+    const prevWidgets = this.widgets;
+    if (!this.useFallbackStorage) {
+      await this.deleteWidgetDir(safeId);
+    }
+    this.widgets = this.widgets.filter((w) => w.id !== safeId);
+    if (this.useFallbackStorage) {
+      try {
+        this.saveFallbackMap();
+      } catch (error) {
+        this.widgets = prevWidgets;
+        throw error;
+      }
+    }
+
+    if (this.syncedActiveId === safeId) {
+      this.syncedActiveId = null;
+    }
+    if (this.activeId === safeId) {
       const nextActive = this.list()[0]?.id ?? null;
       this.activeId = nextActive;
       writeLocalPref(ACTIVE_KEY, nextActive);
       if (nextActive) {
         const nextWidget = this.get(nextActive);
-        if (nextWidget) await this.pushToNative(nextWidget);
+        if (nextWidget) {
+          const nativeNext = await this.pushToNative(nextWidget, { includeState: false, isDefault: true });
+          if (nativeNext) {
+            nextWidget.state = cloneJson(nativeNext.state);
+            nextWidget.timers = cloneJson(nativeNext.timers);
+            nextWidget.revision = nativeNext.revision;
+            nextWidget.updatedAt = nativeNext.updatedAt;
+            await this.writeWidgetFile(nextWidget);
+            this.syncedActiveId = nextActive;
+          }
+        }
       }
     }
-    await this.deleteWidgetDir(id);
     try {
-      await CapgoWidgetKit.endTemplateActivity({ activityId: id });
+      await CapgoWidgetKit.endTemplateActivity({ activityId: safeId });
       await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND });
     } catch {
       // Ignore off-device errors.
@@ -589,6 +721,7 @@ export class CustomWidgetStore {
     this.widgets = [];
     this.loaded = false;
     this.activeId = readLocalPref(ACTIVE_KEY);
+    this.syncedActiveId = null;
     this.useFallbackStorage = true;
   }
 }

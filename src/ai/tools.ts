@@ -265,7 +265,7 @@ export const MAPP_TOOL_NAMESPACE = {
 export interface ToolContext {
   openApp(id: string): Promise<void>;
   /** Opens a custom widget preview in the Widgets sheet. */
-  openWidget?(id: string): Promise<void>;
+  openWidget?(id: string, explicit?: boolean): Promise<void>;
   /** Waits briefly so a freshly loaded app can report errors. */
   settle(): Promise<void>;
   /**
@@ -485,13 +485,13 @@ export async function runTool(
         definition,
         state,
         origin: ctx.restricted ? 'link' : 'chat',
+        activate: true,
       });
-      await customWidgetStore.setActive(created.id);
       if (ctx.restricted) {
         ctx.restricted.createdWidgetIds ??= new Set<string>();
         ctx.restricted.createdWidgetIds.add(created.id);
       }
-      await ctx.openWidget?.(created.id);
+      await ctx.openWidget?.(created.id, false);
       return JSON.stringify({
         ok: true,
         id: created.id,
@@ -501,6 +501,10 @@ export async function runTool(
     }
     case 'update_widget': {
       await customWidgetStore.load();
+      const hasExplicitState = args.state_json !== undefined || args.state !== undefined;
+      if (!hasExplicitState) {
+        await customWidgetStore.reconcileFromNative(id);
+      }
       const existing = customWidgetStore.require(id);
       let nextAppId = existing.appId;
       if ('appId' in args && typeof args.appId === 'string') {
@@ -527,12 +531,15 @@ export async function runTool(
       const timers = args.timers_json !== undefined || args.timers !== undefined
         ? parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json')
         : existing.definition.timers;
-      const state = args.state_json !== undefined || args.state !== undefined
-        ? parseJsonArg<SvgTemplateState>(args.state_json ?? args.state, 'state_json') ?? existing.state
-        : existing.state;
-      if (!state || typeof state !== 'object' || Array.isArray(state)) {
-        throw new Error('state_json must be a JSON object.');
+      let explicitState: SvgTemplateState | undefined;
+      if (hasExplicitState) {
+        const parsedState = parseJsonArg<SvgTemplateState>(args.state_json ?? args.state, 'state_json');
+        if (!parsedState || typeof parsedState !== 'object' || Array.isArray(parsedState)) {
+          throw new Error('state_json must be a JSON object.');
+        }
+        explicitState = parsedState;
       }
+      const validationState = explicitState ?? existing.state;
 
       const rawErrors = findRawSvgSecurityErrors({
         svg: args.svg,
@@ -540,13 +547,16 @@ export async function runTool(
       });
       if (rawErrors.length) throw new Error(rawErrors.join(' '));
 
+      const hasArtworkUpdate = typeof args.svg === 'string' || args.frames_json !== undefined || args.frames !== undefined;
       const sizeChanged = args.size !== undefined && nextSize !== existing.size;
+      const prevWidth = existing.definition.layouts.homeScreen?.width;
+      const prevHeight = existing.definition.layouts.homeScreen?.height;
       const definition = normalizeWidgetInput({
         id: existing.definition.id,
         version: existing.definition.version,
         size: nextSize,
-        width: sizeChanged ? dims.width : existing.definition.layouts.homeScreen?.width ?? dims.width,
-        height: sizeChanged ? dims.height : existing.definition.layouts.homeScreen?.height ?? dims.height,
+        width: sizeChanged && (hasArtworkUpdate || !prevWidth) ? dims.width : (prevWidth ?? dims.width),
+        height: sizeChanged && (hasArtworkUpdate || !prevHeight) ? dims.height : (prevHeight ?? dims.height),
         svg: typeof args.svg === 'string' ? args.svg : existing.definition.layouts.homeScreen?.svg,
         frames,
         frameIdPath: typeof args.frameIdPath === 'string' ? args.frameIdPath : existing.definition.layouts.homeScreen?.frameIdPath,
@@ -555,7 +565,7 @@ export async function runTool(
         actions,
         timers,
       });
-      const check = validateWidgetDefinition(definition, state);
+      const check = validateWidgetDefinition(definition, validationState);
       if (!check.valid) throw new Error(check.errors.join(' '));
 
       const updated = await customWidgetStore.update(id, {
@@ -567,9 +577,9 @@ export async function runTool(
         appId: nextAppId,
         ...(typeof args.backgroundColor === 'string' ? { backgroundColor: args.backgroundColor } : {}),
         definition,
-        state,
+        ...(explicitState !== undefined ? { state: explicitState } : {}),
       });
-      await ctx.openWidget?.(updated.id);
+      await ctx.openWidget?.(updated.id, false);
       return JSON.stringify({
         ok: true,
         id: updated.id,
@@ -580,7 +590,7 @@ export async function runTool(
     case 'open_widget': {
       await customWidgetStore.load();
       customWidgetStore.require(id);
-      await ctx.openWidget?.(id);
+      await ctx.openWidget?.(id, true);
       return JSON.stringify({ ok: true, id });
     }
     default:

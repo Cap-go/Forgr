@@ -9,6 +9,9 @@ export interface PendingJob {
   savedAt: number;
   /** Started from an outside link: keeps the restricted toolset on resume. */
   restricted?: boolean;
+  /** App and widget ids created earlier in a restricted link run, preserved across resumes. */
+  createdAppIds?: string[];
+  createdWidgetIds?: string[];
 }
 
 export interface MiniAppMeta {

@@ -1,4 +1,5 @@
 import { App as CapApp } from '@capacitor/app';
+import type { JsonObject } from '@capgo/capacitor-widget-kit';
 import { NativeNavigation } from '@capgo/capacitor-native-navigation';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
@@ -193,7 +194,7 @@ export class Shell {
       if (active) void this.openFromWidget();
     });
     void syncWidget(appStore.list());
-    void customWidgetStore.reconcileFromNative().then(() => customWidgetStore.syncAll());
+    void customWidgetStore.syncAll();
     void this.openFromWidget();
 
     if (Capacitor.isNativePlatform()) {
@@ -388,6 +389,7 @@ export class Shell {
       await appStore.writeChat(HOME_CHAT, []);
     }
     this.currentAppId = id;
+    this.editingWidgetId = null;
     // Each app keeps its own conversation in its folder: show it when the app opens.
     if (!this.running && this.conversation.key !== id) await this.loadConversation(id);
     this.mountFrame(app, await appStore.readHtml(id));
@@ -450,6 +452,7 @@ export class Shell {
     this.frame?.remove();
     this.frame = null;
     this.currentAppId = null;
+    this.editingWidgetId = null;
     this.editing = false;
     this.stage.classList.add('hidden');
     this.home.classList.remove('hidden');
@@ -493,8 +496,11 @@ export class Shell {
         return;
       case 'open':
       case 'edit': {
+        let actedWidgetId: string | undefined;
         if (link.action === 'open' && link.widget && link.widgetAction) {
-          await customWidgetStore.performAction(link.widget, link.widgetAction, link.source).catch(() => undefined);
+          actedWidgetId = link.widget;
+          const payload = this.resolveHotspotPayload(link.widget, link.widgetAction, link.source, link.payload);
+          await customWidgetStore.performAction(link.widget, link.widgetAction, link.source, payload).catch(() => undefined);
         }
         const wanted = link.app.toLowerCase();
         const app = appStore.list().find((a) => a.id === link.app || a.name.toLowerCase() === wanted);
@@ -503,14 +509,19 @@ export class Shell {
           return;
         }
         this.dismissPresentedSheet();
-        await this.openApp(app.id);
+        if (actedWidgetId && this.currentAppId === app.id && this.bridge) {
+          void this.bridge.flushWidgetEvents();
+        } else {
+          await this.openApp(app.id);
+        }
         // Edits from a link are only prefilled: the user reviews and sends.
         if (link.action === 'edit') this.openChat(app.id, link.prompt);
         return;
       }
       case 'widget': {
         if (link.id && link.widgetAction) {
-          await customWidgetStore.performAction(link.id, link.widgetAction, link.source).catch(() => undefined);
+          const payload = this.resolveHotspotPayload(link.id, link.widgetAction, link.source, link.payload);
+          await customWidgetStore.performAction(link.id, link.widgetAction, link.source, payload).catch(() => undefined);
         }
         this.dismissPresentedSheet();
         this.showWidget('custom', link.id);
@@ -530,6 +541,22 @@ export class Shell {
         return;
       }
     }
+  }
+
+  private resolveHotspotPayload(
+    widgetId: string,
+    actionId: string,
+    sourceId?: string,
+    explicitPayload?: Record<string, unknown>,
+  ): JsonObject | undefined {
+    if (explicitPayload) return explicitPayload as JsonObject;
+    const widget = customWidgetStore.get(widgetId);
+    if (!widget) return undefined;
+    const resolved = customWidgetStore.resolvePreview(widget);
+    const hotspots = resolved?.hotspots ?? widget.definition.layouts.homeScreen?.hotspots ?? [];
+    const match = (sourceId ? hotspots.find((spot) => spot.id === sourceId) : undefined)
+      ?? hotspots.find((spot) => spot.actionId === actionId && (!sourceId || spot.id === sourceId));
+    return match?.payload;
   }
 
   private async joinSpace(code: string): Promise<void> {
@@ -689,6 +716,7 @@ export class Shell {
     this.editingWidgetId = appId ? null : widgetId;
     const key = appId ?? HOME_CHAT;
     if (this.conversation.key !== key && !this.running) void this.loadConversation(key);
+    else if (!this.conversation.messages.length && !this.running) this.renderMessages();
     this.sheet.classList.toggle('full', !appId);
     this.sheetOpen = true;
     this.syncChatSheet();
@@ -782,9 +810,9 @@ export class Shell {
 
   private updateChrome(): void {
     this.syncNativeNavigation();
-    const app = this.currentAppId ? appStore.get(this.currentAppId) : undefined;
-    const widget = !app && this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
-    this.sheetTitle.replaceChildren(app ? app.name : widget ? widget.name : 'New Tool');
+    const widget = this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+    const app = !widget && this.currentAppId ? appStore.get(this.currentAppId) : undefined;
+    this.sheetTitle.replaceChildren(widget ? widget.name : app ? app.name : 'New Tool');
     this.undoBtn.classList.toggle('hidden', !app);
     const sheetOpen = this.sheetOpen;
     this.bubble.classList.toggle('hidden', !(app && this.editing && !sheetOpen));
@@ -811,8 +839,8 @@ export class Shell {
   private renderMessages(): void {
     this.messagesEl.replaceChildren();
     if (!this.conversation.messages.length) {
-      const app = this.currentAppId ? appStore.get(this.currentAppId) : undefined;
-      const widget = !app && this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+      const widget = this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+      const app = !widget && this.currentAppId ? appStore.get(this.currentAppId) : undefined;
       const ideas = app
         ? ['Make it prettier', 'Add a dark theme', 'Add a reminder notification', 'Fix anything broken']
         : widget
@@ -1023,6 +1051,12 @@ export class Shell {
     // Continue from the last finished step when an earlier run was interrupted.
     const saved = retry ? await appStore.readJob(conversation.key) : null;
     if (saved?.restricted) fromLink = true;
+    const restricted = fromLink
+      ? {
+          createdIds: new Set<string>(saved?.createdAppIds ?? []),
+          createdWidgetIds: new Set<string>(saved?.createdWidgetIds ?? []),
+        }
+      : undefined;
     const job = { prompt: text, key: conversation.key };
     if (retry) {
       // Drop the failed answer; the user message stays as the prompt.
@@ -1033,7 +1067,17 @@ export class Shell {
       this.messagesEl.append(this.bubbleFor('user', text));
       // Saved now so the request survives iOS killing Forgr mid-run.
       await appStore.writeChat(conversation.key, conversation.messages);
-      await appStore.writeJob(conversation.key, { prompt: text, input: [], answer: '', savedAt: Date.now(), restricted: fromLink });
+      await appStore.writeJob(conversation.key, {
+        prompt: text,
+        input: [],
+        answer: '',
+        savedAt: Date.now(),
+        restricted: fromLink,
+        ...(restricted ? {
+          createdAppIds: [...restricted.createdIds],
+          createdWidgetIds: [...restricted.createdWidgetIds],
+        } : {}),
+      });
       if (fromLink) {
         this.messagesEl.append(h('div', { class: 'msg assistant note' }, 'Started from a link. This request can only create a new tool.'));
       }
@@ -1062,8 +1106,8 @@ export class Shell {
     this.sendBtn.setAttribute('aria-label', 'Stop');
     this.updateChrome();
 
-    const current = this.currentAppId ? appStore.get(this.currentAppId) : undefined;
-    const currentWidget = !current && this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+    const currentWidget = this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+    const current = !currentWidget && this.currentAppId ? appStore.get(this.currentAppId) : undefined;
     try {
       const answer = await this.agent(
         conversation.messages,
@@ -1075,13 +1119,13 @@ export class Shell {
             this.editing = true;
             this.updateChrome();
           },
-          openWidget: async (id) => {
+          openWidget: async (id, explicit = false) => {
             this.editingWidgetId = id;
             this.updateChrome();
-            if (!this.sheetOpen) this.showWidget('custom', id);
+            if (explicit || !this.sheetOpen) this.showWidget('custom', id);
           },
           settle: () => new Promise((r) => window.setTimeout(r, 1200)),
-          ...(fromLink ? { restricted: { createdIds: new Set<string>() } } : {}),
+          ...(restricted ? { restricted } : {}),
           requestSecret: async (spec) => {
             activity.step(`Waiting for ${spec.label}`);
             const card = secretCard({
@@ -1159,7 +1203,17 @@ export class Shell {
               void appStore.clearJob(job.key);
               job.key = conversation.key;
             }
-            void appStore.writeJob(job.key, { prompt: job.prompt, input, answer, savedAt: Date.now(), restricted: fromLink });
+            void appStore.writeJob(job.key, {
+              prompt: job.prompt,
+              input,
+              answer,
+              savedAt: Date.now(),
+              restricted: fromLink,
+              ...(restricted ? {
+                createdAppIds: [...restricted.createdIds],
+                createdWidgetIds: [...restricted.createdWidgetIds],
+              } : {}),
+            });
           },
           onRetry: () => {
             reply.remove();
@@ -1488,7 +1542,22 @@ export class Shell {
 
     const body = h('div', {});
     const tabsWrap = h('div', {});
+    let renderedTab: 'custom' | 'launcher' | null = null;
     let closeModal = () => undefined;
+
+    const refreshPreviewImage = () => {
+      if (activeTab !== 'custom') return;
+      const widgets = customWidgetStore.list();
+      const selected = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
+      if (!selected) return;
+      const resolved = customWidgetStore.resolvePreview(selected);
+      const img = body.querySelector<HTMLImageElement>('.w-svg-img');
+      if (img && resolved?.svg) {
+        img.src = svgToDataUri(resolved.svg);
+        return;
+      }
+      paint();
+    };
 
     const syncTimer = (widgets: CustomWidgetMeta[]) => {
       window.clearInterval(timerId);
@@ -1503,15 +1572,28 @@ export class Shell {
           timerId = 0;
           return;
         }
-        paint();
+        refreshPreviewImage();
       }, 1000);
     };
 
     const paint = () => {
-      tabsWrap.replaceChildren(buildWidgetsTabs(activeTab, (next) => {
-        activeTab = next;
-        paint();
-      }));
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const focusContainer = activeEl && tabsWrap.contains(activeEl)
+        ? tabsWrap
+        : activeEl && body.contains(activeEl)
+          ? body
+          : null;
+      const focusKey = focusContainer
+        ? activeEl?.closest<HTMLElement>('[data-focus-key]')?.dataset.focusKey ?? null
+        : null;
+
+      if (renderedTab !== activeTab) {
+        renderedTab = activeTab;
+        tabsWrap.replaceChildren(buildWidgetsTabs(activeTab, (next) => {
+          activeTab = next;
+          paint();
+        }));
+      }
 
       if (activeTab === 'launcher') {
         syncTimer([]);
@@ -1530,98 +1612,126 @@ export class Shell {
             paint();
           },
         }));
-        return;
-      }
+      } else {
+        const widgets = customWidgetStore.list();
+        if (selectedId && !widgets.some((w) => w.id === selectedId)) {
+          selectedId = widgets[0]?.id ?? null;
+        } else if (!selectedId && widgets.length) {
+          selectedId = customWidgetStore.getActiveId() ?? widgets[0].id;
+        }
+        syncTimer(widgets);
 
-      const widgets = customWidgetStore.list();
-      if (selectedId && !widgets.some((w) => w.id === selectedId)) {
-        selectedId = widgets[0]?.id ?? null;
-      } else if (!selectedId && widgets.length) {
-        selectedId = customWidgetStore.getActiveId() ?? widgets[0].id;
-      }
-      syncTimer(widgets);
-
-      body.replaceChildren(buildCustomWidgetsSheet({
-        widgets,
-        selectedId,
-        activeId: customWidgetStore.getActiveId(),
-        size: customSize,
-        apps: appStore.list(),
-        statusText,
-        onSelect: (id) => {
-          selectedId = id;
-          customSize = customWidgetStore.get(id)?.size ?? 'medium';
-          statusText = null;
-          paint();
-        },
-        onSize: (next) => {
-          customSize = next;
-          paint();
-        },
-        onAction: async (widget, hotspot) => {
-          try {
-            if (hotspot.role === 'link') {
-              await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload).catch(() => undefined);
-              if (widget.appId && appStore.get(widget.appId)) {
-                closeModal();
-                await this.openApp(widget.appId);
+        body.replaceChildren(buildCustomWidgetsSheet({
+          widgets,
+          selectedId,
+          activeId: customWidgetStore.getActiveId(),
+          size: customSize,
+          apps: appStore.list(),
+          statusText,
+          onSelect: (id) => {
+            selectedId = id;
+            customSize = customWidgetStore.get(id)?.size ?? 'medium';
+            statusText = null;
+            paint();
+          },
+          onSize: (next) => {
+            customSize = next;
+            paint();
+          },
+          onAction: async (widget, hotspot) => {
+            try {
+              if (hotspot.role === 'link') {
+                await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload).catch(() => undefined);
+                if (widget.appId && appStore.get(widget.appId)) {
+                  closeModal();
+                  if (this.currentAppId === widget.appId && this.bridge) {
+                    void this.bridge.flushWidgetEvents();
+                  } else {
+                    await this.openApp(widget.appId);
+                  }
+                  return;
+                }
+                statusText = `Triggered "${hotspot.label ?? hotspot.actionId}"`;
+                paint();
                 return;
               }
-              statusText = `Triggered "${hotspot.label ?? hotspot.actionId}"`;
+              const res = await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
+              haptic();
+              statusText = `Ran "${hotspot.label ?? hotspot.actionId}" · rev ${res.widget.revision}`;
               paint();
-              return;
+            } catch (error) {
+              this.toast(error instanceof Error ? error.message : 'Action failed');
             }
-            const res = await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
-            haptic();
-            statusText = `Ran "${hotspot.label ?? hotspot.actionId}" · rev ${res.widget.revision}`;
-            paint();
-          } catch (error) {
-            this.toast(error instanceof Error ? error.message : 'Action failed');
-          }
-        },
-        onSetActive: async (widget) => {
-          await customWidgetStore.setActive(widget.id);
-          haptic();
-          statusText = 'Set as active Home Screen widget';
-          paint();
-        },
-        onEdit: (widget) => {
-          closeModal();
-          if (widget) this.openChat(null, '', widget.id);
-          else this.openChat(null, 'Build a custom Home Screen widget for ', null);
-        },
-        onOpenApp: (appId) => {
-          closeModal();
-          if (appStore.get(appId)) void this.openApp(appId);
-        },
-        onDelete: async (widget) => {
-          await customWidgetStore.delete(widget.id);
-          selectedId = customWidgetStore.getActiveId();
-          customSize = (selectedId ? customWidgetStore.get(selectedId)?.size : undefined) ?? 'medium';
-          statusText = null;
-          this.toast(`Deleted ${widget.name}`);
-          paint();
-        },
-        onInstallTemplate: async (tpl) => {
-          const created = await customWidgetStore.create({
-            name: tpl.name,
-            emoji: tpl.emoji,
-            color: tpl.color,
-            description: tpl.description,
-            size: tpl.size,
-            backgroundColor: tpl.backgroundColor,
-            definition: tpl.definition,
-            state: tpl.state,
-            origin: 'template',
-          });
-          await customWidgetStore.setActive(created.id);
-          selectedId = created.id;
-          customSize = created.size;
-          statusText = `Added ${created.name}`;
-          haptic();
-          paint();
-        },
-      }));
+          },
+          onSetActive: async (widget) => {
+            try {
+              await customWidgetStore.setActive(widget.id);
+              haptic();
+              statusText = 'Set as active Home Screen widget';
+              paint();
+            } catch (error) {
+              statusText = null;
+              this.toast(error instanceof Error ? error.message : 'Could not set active widget');
+              paint();
+            }
+          },
+          onEdit: (widget) => {
+            closeModal();
+            if (this.currentAppId) this.goHome();
+            if (widget) this.openChat(null, '', widget.id);
+            else this.openChat(null, 'Build a custom Home Screen widget for ', null);
+          },
+          onOpenApp: (appId) => {
+            closeModal();
+            if (appStore.get(appId)) void this.openApp(appId);
+          },
+          onDelete: async (widget) => {
+            try {
+              await customWidgetStore.delete(widget.id);
+              selectedId = customWidgetStore.getActiveId();
+              customSize = (selectedId ? customWidgetStore.get(selectedId)?.size : undefined) ?? 'medium';
+              statusText = null;
+              this.toast(`Deleted ${widget.name}`);
+              paint();
+            } catch (error) {
+              this.toast(error instanceof Error ? error.message : 'Could not delete widget');
+              paint();
+            }
+          },
+          onInstallTemplate: async (tpl) => {
+            try {
+              const created = await customWidgetStore.create({
+                name: tpl.name,
+                emoji: tpl.emoji,
+                color: tpl.color,
+                description: tpl.description,
+                size: tpl.size,
+                backgroundColor: tpl.backgroundColor,
+                definition: tpl.definition,
+                state: tpl.state,
+                origin: 'template',
+                activate: true,
+              });
+              await customWidgetStore.setActive(created.id);
+              selectedId = created.id;
+              customSize = created.size;
+              statusText = `Added ${created.name}`;
+              haptic();
+              paint();
+            } catch (error) {
+              this.toast(error instanceof Error ? error.message : 'Could not add widget');
+              paint();
+            }
+          },
+        }));
+      }
+
+      if (focusKey) {
+        const escaped = focusKey.replace(/["\\]/g, '\\$&');
+        const nextTarget = (focusContainer === tabsWrap ? tabsWrap : body)
+          .querySelector<HTMLElement>(`[data-focus-key="${escaped}"]`);
+        nextTarget?.focus({ preventScroll: true });
+      }
     };
 
     this.showModal((close) => {
