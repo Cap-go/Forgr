@@ -499,87 +499,93 @@ export async function runTool(
     }
     case 'update_widget': {
       await customWidgetStore.load();
+      customWidgetStore.require(id);
       const hasExplicitState = args.state_json !== undefined || args.state !== undefined;
-      if (!hasExplicitState) {
-        await customWidgetStore.reconcileFromNative(id);
-      }
-      const existing = customWidgetStore.require(id);
-      let nextAppId = existing.appId;
-      if ('appId' in args && typeof args.appId === 'string') {
-        const trimmed = args.appId.trim();
-        if (!trimmed) {
-          nextAppId = undefined;
-        } else {
-          if (ctx.restricted && !ctx.restricted.createdIds.has(trimmed)) {
-            throw new Error('Requests started from a link can only link to an app they created.');
-          }
-          await appStore.load();
-          appStore.require(trimmed);
-          nextAppId = trimmed;
-        }
-      }
-      const nextSize = normalizeWidgetSize(args.size, existing.size);
-      const dims = WIDGET_DIMENSIONS[nextSize];
-      const frames = args.frames_json !== undefined || args.frames !== undefined
-        ? parseJsonArg<SvgTemplateFrame[]>(args.frames_json ?? args.frames, 'frames_json')
-        : existing.definition.layouts.homeScreen?.frames;
-      const actions = args.actions_json !== undefined || args.actions !== undefined
-        ? parseJsonArg<SvgTemplateActionDefinition[]>(args.actions_json ?? args.actions, 'actions_json')
-        : existing.definition.actions;
-      const timers = args.timers_json !== undefined || args.timers !== undefined
-        ? parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json')
-        : existing.definition.timers;
       const rawState = args.state_json !== undefined ? args.state_json : args.state;
       const explicitState = hasExplicitState ? parseStateArg(rawState, false) : undefined;
       if (hasExplicitState && explicitState === undefined) {
         throw new Error('state_json must be a JSON object.');
       }
-      const validationState = explicitState ?? existing.state;
+      const hasExplicitAppId = 'appId' in args && typeof args.appId === 'string';
+      let validatedTargetAppId: string | undefined;
+      if (hasExplicitAppId) {
+        const trimmed = String(args.appId).trim();
+        if (trimmed) {
+          if (ctx.restricted && !ctx.restricted.createdIds.has(trimmed)) {
+            throw new Error('Requests started from a link can only link to an app they created.');
+          }
+          await appStore.load();
+          appStore.require(trimmed);
+          validatedTargetAppId = trimmed;
+        }
+      }
+      const hasExplicitFrames = args.frames_json !== undefined || args.frames !== undefined;
+      const explicitFrames = hasExplicitFrames
+        ? parseJsonArg<SvgTemplateFrame[]>(args.frames_json ?? args.frames, 'frames_json')
+        : undefined;
+      const explicitActions = args.actions_json !== undefined || args.actions !== undefined
+        ? parseJsonArg<SvgTemplateActionDefinition[]>(args.actions_json ?? args.actions, 'actions_json')
+        : undefined;
+      const explicitTimers = args.timers_json !== undefined || args.timers !== undefined
+        ? parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json')
+        : undefined;
 
       const rawErrors = findRawSvgSecurityErrors({
         svg: args.svg,
-        frames,
+        frames: explicitFrames,
       });
       if (rawErrors.length) throw new Error(rawErrors.join(' '));
 
-      const hasArtworkUpdate = typeof args.svg === 'string' || args.frames_json !== undefined || args.frames !== undefined;
-      const sizeChanged = args.size !== undefined && nextSize !== existing.size;
-      const prevWidth = existing.definition.layouts.homeScreen?.width;
-      const prevHeight = existing.definition.layouts.homeScreen?.height;
-      const definition = normalizeWidgetInput({
-        id: existing.definition.id,
-        version: existing.definition.version,
-        size: nextSize,
-        width: sizeChanged && (hasArtworkUpdate || !prevWidth) ? dims.width : (prevWidth ?? dims.width),
-        height: sizeChanged && (hasArtworkUpdate || !prevHeight) ? dims.height : (prevHeight ?? dims.height),
-        svg: typeof args.svg === 'string' ? args.svg : existing.definition.layouts.homeScreen?.svg,
-        frames,
-        frameIdPath: typeof args.frameIdPath === 'string' ? args.frameIdPath : existing.definition.layouts.homeScreen?.frameIdPath,
-        defaultFrameId: typeof args.defaultFrameId === 'string' ? args.defaultFrameId : existing.definition.layouts.homeScreen?.defaultFrameId,
-        hotspots: Array.isArray(args.hotspots) ? (args.hotspots as SvgTemplateHotspot[]) : existing.definition.layouts.homeScreen?.hotspots,
-        actions,
-        timers,
-      });
-      const check = validateWidgetDefinition(definition, validationState);
-      if (!check.valid) throw new Error(check.errors.join(' '));
+      let checkWarnings: string[] = [];
+      const updated = await customWidgetStore.updateWith(id, (existing) => {
+        const nextAppId = hasExplicitAppId ? validatedTargetAppId : existing.appId;
+        const nextSize = normalizeWidgetSize(args.size, existing.size);
+        const dims = WIDGET_DIMENSIONS[nextSize];
+        const frames = hasExplicitFrames ? explicitFrames : existing.definition.layouts.homeScreen?.frames;
+        const actions = explicitActions !== undefined ? explicitActions : existing.definition.actions;
+        const timers = explicitTimers !== undefined ? explicitTimers : existing.definition.timers;
+        const validationState = explicitState ?? existing.state;
 
-      const updated = await customWidgetStore.update(id, {
-        ...(typeof args.name === 'string' ? { name: args.name } : {}),
-        ...(typeof args.emoji === 'string' ? { emoji: args.emoji } : {}),
-        ...(typeof args.color === 'string' ? { color: args.color } : {}),
-        ...(typeof args.description === 'string' ? { description: args.description } : {}),
-        size: nextSize,
-        appId: nextAppId,
-        ...(typeof args.backgroundColor === 'string' ? { backgroundColor: args.backgroundColor } : {}),
-        definition,
-        ...(explicitState !== undefined ? { state: explicitState } : {}),
-      });
+        const hasArtworkUpdate = typeof args.svg === 'string' || hasExplicitFrames;
+        const sizeChanged = args.size !== undefined && nextSize !== existing.size;
+        const prevWidth = existing.definition.layouts.homeScreen?.width;
+        const prevHeight = existing.definition.layouts.homeScreen?.height;
+        const definition = normalizeWidgetInput({
+          id: existing.definition.id,
+          version: existing.definition.version,
+          size: nextSize,
+          width: sizeChanged && (hasArtworkUpdate || !prevWidth) ? dims.width : (prevWidth ?? dims.width),
+          height: sizeChanged && (hasArtworkUpdate || !prevHeight) ? dims.height : (prevHeight ?? dims.height),
+          svg: typeof args.svg === 'string' ? args.svg : existing.definition.layouts.homeScreen?.svg,
+          frames,
+          frameIdPath: typeof args.frameIdPath === 'string' ? args.frameIdPath : existing.definition.layouts.homeScreen?.frameIdPath,
+          defaultFrameId: typeof args.defaultFrameId === 'string' ? args.defaultFrameId : existing.definition.layouts.homeScreen?.defaultFrameId,
+          hotspots: Array.isArray(args.hotspots) ? (args.hotspots as SvgTemplateHotspot[]) : existing.definition.layouts.homeScreen?.hotspots,
+          actions,
+          timers,
+        });
+        const check = validateWidgetDefinition(definition, validationState);
+        if (!check.valid) throw new Error(check.errors.join(' '));
+        checkWarnings = check.warnings;
+
+        return {
+          ...(typeof args.name === 'string' ? { name: args.name } : {}),
+          ...(typeof args.emoji === 'string' ? { emoji: args.emoji } : {}),
+          ...(typeof args.color === 'string' ? { color: args.color } : {}),
+          ...(typeof args.description === 'string' ? { description: args.description } : {}),
+          size: nextSize,
+          appId: nextAppId,
+          ...(typeof args.backgroundColor === 'string' ? { backgroundColor: args.backgroundColor } : {}),
+          definition,
+          ...(explicitState !== undefined ? { state: explicitState } : {}),
+        };
+      }, { reconcileBeforeRead: !hasExplicitState });
       await ctx.openWidget?.(updated.id, false);
       return JSON.stringify({
         ok: true,
         id: updated.id,
         revision: updated.revision,
-        warnings: check.warnings.length ? check.warnings : 'none',
+        warnings: checkWarnings.length ? checkWarnings : 'none',
       });
     }
     case 'open_widget': {

@@ -21,6 +21,7 @@ const ACTIVE_KEY = 'forgr_active_custom_widget_v1';
 const PENDING_ACTIVE_KEY = 'forgr_pending_active_widget_v1';
 const WEB_FALLBACK_KEY = 'forgr_custom_widgets_v1';
 const PENDING_NATIVE_UPDATES_KEY = 'forgr_pending_widget_updates_v1';
+const PENDING_NATIVE_UPDATES_FILE = 'mapp/widgets-pending-updates.json';
 const PENDING_NATIVE_DELETES_KEY = 'forgr_pending_widget_deletes_v1';
 const PENDING_NATIVE_DELETES_FILE = 'mapp/widgets-pending-deletes.json';
 
@@ -132,13 +133,12 @@ function readPendingActiveId(): string | null {
   return raw && SAFE_WIDGET_ID_RE.test(raw) ? raw : null;
 }
 
-function readPendingNativeUpdates(): Map<string, boolean> {
-  const raw = readLocalPref(PENDING_NATIVE_UPDATES_KEY);
+function parsePendingNativeUpdateMap(raw: string | null): Map<string, boolean> {
   const map = new Map<string, boolean>();
   if (!raw) return map;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object') {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       for (const [k, v] of Object.entries(parsed)) {
         if (typeof v === 'boolean' && SAFE_WIDGET_ID_RE.test(k)) {
           map.set(k, v);
@@ -149,6 +149,10 @@ function readPendingNativeUpdates(): Map<string, boolean> {
     // Ignore corrupt cache.
   }
   return map;
+}
+
+function readPendingNativeUpdates(): Map<string, boolean> {
+  return parsePendingNativeUpdateMap(readLocalPref(PENDING_NATIVE_UPDATES_KEY));
 }
 
 function parsePendingNativeDeleteList(raw: string | null): string[] {
@@ -244,11 +248,76 @@ export class CustomWidgetStore {
     for (const fn of this.listeners) fn();
   }
 
-  private savePendingNativeUpdates(): void {
-    writeLocalPref(
-      PENDING_NATIVE_UPDATES_KEY,
-      this.pendingNativeUpdates.size ? JSON.stringify(Object.fromEntries(this.pendingNativeUpdates)) : null,
-    );
+  private async persistPendingNativeUpdatesStrict(): Promise<void> {
+    const payload = JSON.stringify(Object.fromEntries(this.pendingNativeUpdates));
+    let saved = false;
+    let lastError: unknown = null;
+
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(PENDING_NATIVE_UPDATES_KEY, payload);
+        saved = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+
+    if (!this.useFallbackStorage) {
+      try {
+        await this.fs.writeFile({
+          path: PENDING_NATIVE_UPDATES_FILE,
+          data: payload,
+          directory: Directory.Data,
+          encoding: Encoding.UTF8,
+          recursive: true,
+        });
+        this.diskStorageAvailable = true;
+        saved = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+
+    if (!saved) {
+      throw lastError ?? new Error('Could not persist pending native widget update.');
+    }
+  }
+
+  private async persistPendingNativeUpdatesBestEffort(): Promise<void> {
+    const payload = this.pendingNativeUpdates.size ? JSON.stringify(Object.fromEntries(this.pendingNativeUpdates)) : null;
+    writeLocalPref(PENDING_NATIVE_UPDATES_KEY, payload);
+    if (!this.useFallbackStorage && this.diskStorageAvailable) {
+      await this.fs.writeFile({
+        path: PENDING_NATIVE_UPDATES_FILE,
+        data: JSON.stringify(Object.fromEntries(this.pendingNativeUpdates)),
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      }).catch(() => undefined);
+    }
+  }
+
+  private async commitWidgetUpdateUnlocked(id: string, next: CustomWidgetMeta): Promise<CustomWidgetMeta> {
+    const idx = this.widgets.findIndex((w) => w.id === id);
+    if (idx < 0) {
+      throw new Error(`No widget with id "${id}". Call list_widgets to see ids.`);
+    }
+    const prev = this.widgets[idx];
+    this.widgets[idx] = next;
+    try {
+      await this.writeWidgetFile(next);
+      return next;
+    } catch (error) {
+      this.widgets[idx] = prev;
+      throw error;
+    }
+  }
+
+  private assertOwnedUnlocked(safeId: string, expectedAppId?: string): void {
+    const widget = this.require(safeId);
+    if (expectedAppId !== undefined && widget.appId !== expectedAppId) {
+      throw new Error(`Widget "${safeId}" does not belong to this tool.`);
+    }
   }
 
   private async persistPendingNativeDeletesStrict(): Promise<void> {
@@ -412,6 +481,26 @@ export class CustomWidgetStore {
               this.useFallbackStorage = true;
             }
           }
+          if (!this.useFallbackStorage) {
+            try {
+              const pendingUpdatesFile = await this.fs.readFile({
+                path: PENDING_NATIVE_UPDATES_FILE,
+                directory: Directory.Data,
+                encoding: Encoding.UTF8,
+              });
+              const updatesText = typeof pendingUpdatesFile.data === 'string'
+                ? pendingUpdatesFile.data
+                : await pendingUpdatesFile.data.text();
+              this.diskStorageAvailable = true;
+              for (const [id, includeState] of parsePendingNativeUpdateMap(updatesText)) {
+                this.pendingNativeUpdates.set(id, Boolean(this.pendingNativeUpdates.get(id)) || includeState);
+              }
+            } catch (error) {
+              if (!isNotFoundError(error) && isFilesystemUnavailableError(error) && !this.diskStorageAvailable && this.diskBackedIds.size === 0) {
+                this.useFallbackStorage = true;
+              }
+            }
+          }
         }
         this.widgets = fsOk && !this.useFallbackStorage ? loaded : this.loadFallbackMap();
         this.loaded = true;
@@ -552,67 +641,83 @@ export class CustomWidgetStore {
     }
     let activeWidgetHasDefault = false;
     let adoptedNativeChange = false;
-    let activatedFromPending = false;
-    for (const widget of this.list()) {
-      const pendingIncludeState = this.pendingNativeUpdates.get(widget.id);
-      const hasPendingUpdate = pendingIncludeState !== undefined;
-      const wantsPendingActivate = this.pendingActiveId === widget.id;
-      const needsOutboundPush = hasPendingUpdate || wantsPendingActivate;
-      const native = await this.pushToNative(widget, {
-        includeState: hasPendingUpdate ? pendingIncludeState : false,
-        createOnly: !needsOutboundPush,
-        isDefault: wantsPendingActivate || widget.id === activeId,
-      });
-      if (native) {
-        if (hasPendingUpdate && this.pendingNativeUpdates.delete(widget.id)) {
-          this.savePendingNativeUpdates();
-        }
-        if (native.revision > widget.revision || native.updatedAt > widget.updatedAt) {
-          if (!pendingIncludeState) {
-            widget.state = cloneJson(native.state);
+    try {
+      for (const widget of this.list()) {
+        const pendingIncludeState = this.pendingNativeUpdates.get(widget.id);
+        const hasPendingUpdate = pendingIncludeState !== undefined;
+        const wantsPendingActivate = this.pendingActiveId === widget.id;
+        const needsOutboundPush = hasPendingUpdate || wantsPendingActivate;
+        let native = await this.pushToNative(widget, {
+          includeState: hasPendingUpdate ? pendingIncludeState : false,
+          createOnly: !needsOutboundPush,
+          isDefault: wantsPendingActivate || widget.id === activeId,
+        });
+        if (native) {
+          if (hasPendingUpdate && this.pendingNativeUpdates.delete(widget.id)) {
+            await this.persistPendingNativeUpdatesBestEffort();
           }
-          widget.timers = cloneJson(native.timers);
-          widget.revision = native.revision;
-          widget.updatedAt = native.updatedAt;
-          await this.writeWidgetFile(widget);
-          adoptedNativeChange = true;
-        }
-        if (wantsPendingActivate) {
-          const previousActiveId = activeId;
-          this.activeId = widget.id;
-          writeLocalPref(ACTIVE_KEY, widget.id);
-          this.pendingActiveId = null;
-          writeLocalPref(PENDING_ACTIVE_KEY, null);
-          activeId = widget.id;
-          if (previousActiveId && previousActiveId !== widget.id) {
-            this.pendingDemoteIds.add(previousActiveId);
+          if (native.revision > widget.revision || native.updatedAt > widget.updatedAt) {
+            const staged = cloneJson(widget);
+            if (!pendingIncludeState) {
+              staged.state = cloneJson(native.state);
+            }
+            staged.timers = cloneJson(native.timers);
+            staged.revision = native.revision;
+            staged.updatedAt = native.updatedAt;
+            try {
+              await this.commitWidgetUpdateUnlocked(widget.id, staged);
+              adoptedNativeChange = true;
+            } catch (error) {
+              console.warn(`[CustomWidgetStore] Failed to persist adopted native snapshot for widget "${widget.id}":`, error);
+            }
           }
-          if (native.definition.metadata?.isDefault === true) {
+          if (wantsPendingActivate) {
+            const previousActiveId = activeId;
+            this.activeId = widget.id;
+            writeLocalPref(ACTIVE_KEY, widget.id);
+            this.pendingActiveId = null;
+            writeLocalPref(PENDING_ACTIVE_KEY, null);
+            activeId = widget.id;
+            if (previousActiveId && previousActiveId !== widget.id) {
+              this.pendingDemoteIds.add(previousActiveId);
+            }
+            if (native.definition.metadata?.isDefault === true) {
+              activeWidgetHasDefault = true;
+              this.pendingDemoteIds.delete(widget.id);
+            }
+            adoptedNativeChange = true;
+          } else if (!activeId && native.definition.metadata?.isDefault === true && widget.origin !== 'link') {
+            this.activeId = widget.id;
+            writeLocalPref(ACTIVE_KEY, widget.id);
+            activeId = widget.id;
             activeWidgetHasDefault = true;
             this.pendingDemoteIds.delete(widget.id);
+          } else if (widget.id === activeId && native.definition.metadata?.isDefault === true) {
+            activeWidgetHasDefault = true;
+            this.pendingDemoteIds.delete(widget.id);
+          } else if (widget.id === activeId && native.definition.metadata?.isDefault !== true && widget.origin !== 'link') {
+            const current = this.get(widget.id) ?? widget;
+            const repaired = await this.pushToNative(current, { includeState: false, isDefault: true });
+            if (repaired) {
+              native = repaired;
+              if (repaired.definition.metadata?.isDefault === true) {
+                activeWidgetHasDefault = true;
+                this.pendingDemoteIds.delete(widget.id);
+              }
+            }
+          } else if (widget.id !== activeId && native.definition.metadata?.isDefault === true) {
+            this.pendingDemoteIds.add(widget.id);
           }
-          activatedFromPending = true;
-          adoptedNativeChange = true;
-        } else if (!activeId && native.definition.metadata?.isDefault === true && widget.origin !== 'link') {
-          this.activeId = widget.id;
-          writeLocalPref(ACTIVE_KEY, widget.id);
-          activeId = widget.id;
-          activeWidgetHasDefault = true;
-          this.pendingDemoteIds.delete(widget.id);
-        } else if (widget.id === activeId && native.definition.metadata?.isDefault === true) {
-          activeWidgetHasDefault = true;
-          this.pendingDemoteIds.delete(widget.id);
-        } else if (widget.id !== activeId && native.definition.metadata?.isDefault === true) {
-          this.pendingDemoteIds.add(widget.id);
         }
       }
-    }
-    if (activatedFromPending && this.pendingDemoteIds.size > 0) {
-      await this.flushPendingDemotesUnlocked(activeId);
-    }
-    this.syncedActiveId = activeId && activeWidgetHasDefault && this.pendingDemoteIds.size === 0 ? activeId : null;
-    if (adoptedNativeChange) {
-      this.emit();
+      if (activeId && activeWidgetHasDefault && this.pendingDemoteIds.size > 0) {
+        await this.flushPendingDemotesUnlocked(activeId);
+      }
+      this.syncedActiveId = activeId && activeWidgetHasDefault && this.pendingDemoteIds.size === 0 ? activeId : null;
+    } finally {
+      if (adoptedNativeChange) {
+        this.emit();
+      }
     }
   }
 
@@ -624,7 +729,7 @@ export class CustomWidgetStore {
     const safeId = assertSafeWidgetId(id);
     let nativeUpdated = false;
     try {
-      const widget = this.get(safeId);
+      let widget = this.get(safeId);
       if (!widget || (this.activeId === safeId) !== isDefault) {
         if (!isDefault) this.pendingDemoteIds.delete(safeId);
         return;
@@ -635,31 +740,44 @@ export class CustomWidgetStore {
         console.warn(`[CustomWidgetStore] Native sync default flag (${isDefault}) failed for widget "${safeId}".`);
         if (!isDefault) {
           this.pendingDemoteIds.add(safeId);
+        } else if (this.activeId === safeId) {
+          this.pendingActiveId = safeId;
+          writeLocalPref(PENDING_ACTIVE_KEY, safeId);
         }
         this.syncedActiveId = null;
         return;
       }
       nativeUpdated = true;
       if (this.pendingNativeUpdates.delete(safeId)) {
-        this.savePendingNativeUpdates();
+        await this.persistPendingNativeUpdatesBestEffort();
+      }
+      if (isDefault && this.pendingActiveId === safeId) {
+        this.pendingActiveId = null;
+        writeLocalPref(PENDING_ACTIVE_KEY, null);
       }
       if (!isDefault) {
         this.pendingDemoteIds.delete(safeId);
       }
+      const staged = cloneJson(widget);
       if (!includeState) {
-        widget.state = cloneJson(native.state);
+        staged.state = cloneJson(native.state);
       }
-      widget.timers = cloneJson(native.timers);
-      widget.revision = native.revision;
-      widget.updatedAt = native.updatedAt;
-      await this.writeWidgetFile(widget);
+      staged.timers = cloneJson(native.timers);
+      staged.revision = native.revision;
+      staged.updatedAt = native.updatedAt;
+      widget = await this.commitWidgetUpdateUnlocked(safeId, staged);
       if (isDefault && this.activeId === safeId && this.pendingDemoteIds.size === 0) {
         this.syncedActiveId = safeId;
       }
     } catch (error) {
       console.warn(`[CustomWidgetStore] Failed to sync default flag (${isDefault}) for widget "${safeId}":`, error);
-      if (!nativeUpdated && !isDefault) {
-        this.pendingDemoteIds.add(safeId);
+      if (!nativeUpdated) {
+        if (!isDefault) {
+          this.pendingDemoteIds.add(safeId);
+        } else if (this.activeId === safeId) {
+          this.pendingActiveId = safeId;
+          writeLocalPref(PENDING_ACTIVE_KEY, safeId);
+        }
         this.syncedActiveId = null;
       }
     }
@@ -681,9 +799,13 @@ export class CustomWidgetStore {
 
   private async setActiveUnlocked(safeId: string): Promise<CustomWidgetMeta> {
     await this.load();
-    const target = this.require(safeId);
+    let target = this.require(safeId);
     const previousId = this.getActiveId();
     if (previousId === target.id && this.syncedActiveId === target.id && this.pendingDemoteIds.size === 0) {
+      if (this.pendingActiveId !== null) {
+        this.pendingActiveId = null;
+        writeLocalPref(PENDING_ACTIVE_KEY, null);
+      }
       return target;
     }
 
@@ -694,7 +816,7 @@ export class CustomWidgetStore {
     }
 
     if (this.pendingNativeUpdates.delete(safeId)) {
-      this.savePendingNativeUpdates();
+      await this.persistPendingNativeUpdatesBestEffort();
     }
     this.activeId = target.id;
     writeLocalPref(ACTIVE_KEY, target.id);
@@ -704,13 +826,14 @@ export class CustomWidgetStore {
       this.pendingDemoteIds.add(previousId);
     }
     this.syncedActiveId = null;
+    const stagedTarget = cloneJson(target);
     if (!includeState) {
-      target.state = cloneJson(nativeTarget.state);
+      stagedTarget.state = cloneJson(nativeTarget.state);
     }
-    target.timers = cloneJson(nativeTarget.timers);
-    target.revision = nativeTarget.revision;
-    target.updatedAt = nativeTarget.updatedAt;
-    await this.writeWidgetFile(target);
+    stagedTarget.timers = cloneJson(nativeTarget.timers);
+    stagedTarget.revision = nativeTarget.revision;
+    stagedTarget.updatedAt = nativeTarget.updatedAt;
+    target = await this.commitWidgetUpdateUnlocked(safeId, stagedTarget);
 
     await this.flushPendingDemotesUnlocked(target.id);
     this.syncedActiveId = this.pendingDemoteIds.size === 0 ? target.id : null;
@@ -775,7 +898,7 @@ export class CustomWidgetStore {
     const native = await this.pushToNative(widget, { includeState: true, isDefault: shouldActivate });
     if (native) {
       if (this.pendingNativeUpdates.delete(widget.id)) {
-        this.savePendingNativeUpdates();
+        await this.persistPendingNativeUpdatesBestEffort();
       }
       widget.timers = cloneJson(native.timers);
       widget.revision = native.revision;
@@ -798,11 +921,24 @@ export class CustomWidgetStore {
         this.syncedActiveId = this.pendingDemoteIds.size === 0 ? widget.id : null;
       }
     } else {
+      const prevPendingUpdate = this.pendingNativeUpdates.get(widget.id);
+      const prevPendingActive = this.pendingActiveId;
       this.pendingNativeUpdates.set(widget.id, true);
-      this.savePendingNativeUpdates();
       if (shouldActivate) {
         this.pendingActiveId = widget.id;
         writeLocalPref(PENDING_ACTIVE_KEY, widget.id);
+      } else if (this.pendingActiveId === widget.id) {
+        this.pendingActiveId = null;
+        writeLocalPref(PENDING_ACTIVE_KEY, null);
+      }
+      try {
+        await this.persistPendingNativeUpdatesStrict();
+      } catch (persistError) {
+        if (prevPendingUpdate === undefined) this.pendingNativeUpdates.delete(widget.id);
+        else this.pendingNativeUpdates.set(widget.id, prevPendingUpdate);
+        this.pendingActiveId = prevPendingActive;
+        writeLocalPref(PENDING_ACTIVE_KEY, prevPendingActive);
+        throw persistError;
       }
     }
     this.emit();
@@ -814,42 +950,44 @@ export class CustomWidgetStore {
     return this.enqueueStoreOp(() => this.updateUnlocked(safeId, patch));
   }
 
-  private async updateUnlocked(safeId: string, patch: UpdateCustomWidgetPatch): Promise<CustomWidgetMeta> {
+  private async updateUnlocked(
+    safeId: string,
+    patch: UpdateCustomWidgetPatch,
+    options?: { skipReconcile?: boolean },
+  ): Promise<CustomWidgetMeta> {
     await this.load();
     const hasExplicitState = patch.state !== undefined;
     const hasPendingState = this.pendingNativeUpdates.get(safeId) === true;
     const includeState = hasExplicitState || hasPendingState;
-    if (!includeState) {
+    if (!includeState && !options?.skipReconcile) {
       await this.reconcileFromNativeUnlocked(safeId);
     }
-    const widget = this.require(safeId);
-    const prevSnapshot = cloneJson(widget);
-    try {
-      if (patch.name !== undefined && patch.name.trim()) widget.name = patch.name.trim().slice(0, 40);
-      if (patch.emoji !== undefined && patch.emoji.trim()) widget.emoji = patch.emoji.trim();
-      if (patch.color !== undefined) widget.color = normalizeHexColor(patch.color, widget.color);
-      if (patch.description !== undefined) widget.description = patch.description.trim();
-      if (patch.size !== undefined) widget.size = normalizeWidgetSize(patch.size, widget.size);
-      if ('appId' in patch) widget.appId = patch.appId || undefined;
-      if (patch.backgroundColor !== undefined) widget.backgroundColor = normalizeHexColor(patch.backgroundColor, widget.backgroundColor);
-      if (patch.definition !== undefined) widget.definition = cloneJson(patch.definition);
-      if (hasExplicitState) widget.state = cloneJson(patch.state!);
-      widget.updatedAt = Date.now();
-      widget.revision += 1;
-
-      const reconciled = createTemplateActivityRecord(widget.definition, widget.state, {
-        activityId: widget.id,
-        openUrl: widgetOpenUrl(widget),
-        revision: widget.revision,
-        updatedAt: widget.updatedAt,
-        timers: widget.timers,
-      });
-      widget.timers = reconciled.timers;
-      await this.writeWidgetFile(widget);
-    } catch (error) {
-      Object.assign(widget, prevSnapshot);
-      throw error;
+    const existingWidget = this.require(safeId);
+    const staged = cloneJson(existingWidget);
+    if (patch.name !== undefined && patch.name.trim()) staged.name = patch.name.trim().slice(0, 40);
+    if (patch.emoji !== undefined && patch.emoji.trim()) staged.emoji = patch.emoji.trim();
+    if (patch.color !== undefined) staged.color = normalizeHexColor(patch.color, staged.color);
+    if (patch.description !== undefined) staged.description = patch.description.trim();
+    if (patch.size !== undefined) staged.size = normalizeWidgetSize(patch.size, staged.size);
+    if ('appId' in patch) {
+      if (patch.appId) staged.appId = patch.appId;
+      else delete staged.appId;
     }
+    if (patch.backgroundColor !== undefined) staged.backgroundColor = normalizeHexColor(patch.backgroundColor, staged.backgroundColor);
+    if (patch.definition !== undefined) staged.definition = cloneJson(patch.definition);
+    if (hasExplicitState) staged.state = cloneJson(patch.state!);
+    staged.updatedAt = Date.now();
+    staged.revision += 1;
+
+    const reconciled = createTemplateActivityRecord(staged.definition, staged.state, {
+      activityId: staged.id,
+      openUrl: widgetOpenUrl(staged),
+      revision: staged.revision,
+      updatedAt: staged.updatedAt,
+      timers: staged.timers,
+    });
+    staged.timers = reconciled.timers;
+    let widget = await this.commitWidgetUpdateUnlocked(safeId, staged);
 
     const wantsPendingActivate = this.pendingActiveId === widget.id;
     const native = await this.pushToNative(widget, {
@@ -858,14 +996,15 @@ export class CustomWidgetStore {
     });
     if (native) {
       if (this.pendingNativeUpdates.delete(widget.id)) {
-        this.savePendingNativeUpdates();
+        await this.persistPendingNativeUpdatesBestEffort();
       }
+      const postNative = cloneJson(widget);
       if (!includeState) {
-        widget.state = cloneJson(native.state);
+        postNative.state = cloneJson(native.state);
       }
-      widget.timers = cloneJson(native.timers);
-      widget.revision = native.revision;
-      widget.updatedAt = native.updatedAt;
+      postNative.timers = cloneJson(native.timers);
+      postNative.revision = native.revision;
+      postNative.updatedAt = native.updatedAt;
       if (wantsPendingActivate) {
         const previousActiveId = this.getActiveId();
         this.activeId = widget.id;
@@ -877,15 +1016,22 @@ export class CustomWidgetStore {
         }
         this.syncedActiveId = null;
       }
-      await this.writeWidgetFile(widget);
+      widget = await this.commitWidgetUpdateUnlocked(widget.id, postNative);
       if (wantsPendingActivate) {
         await this.flushPendingDemotesUnlocked(widget.id);
         this.syncedActiveId = this.pendingDemoteIds.size === 0 ? widget.id : null;
       }
     } else {
-      const nextIncludeState = Boolean(this.pendingNativeUpdates.get(widget.id)) || includeState;
+      const prevPendingUpdate = this.pendingNativeUpdates.get(widget.id);
+      const nextIncludeState = Boolean(prevPendingUpdate) || includeState;
       this.pendingNativeUpdates.set(widget.id, nextIncludeState);
-      this.savePendingNativeUpdates();
+      try {
+        await this.persistPendingNativeUpdatesStrict();
+      } catch (persistError) {
+        if (prevPendingUpdate === undefined) this.pendingNativeUpdates.delete(widget.id);
+        else this.pendingNativeUpdates.set(widget.id, prevPendingUpdate);
+        throw persistError;
+      }
     }
     this.emit();
     return widget;
@@ -908,7 +1054,29 @@ export class CustomWidgetStore {
       if (!existing) {
         return this.createUnlocked(safeId, spec as CreateCustomWidgetInput);
       }
-      return this.updateUnlocked(safeId, spec as UpdateCustomWidgetPatch);
+      return this.updateUnlocked(safeId, spec as UpdateCustomWidgetPatch, {
+        skipReconcile: Boolean(options?.reconcileBeforeRead),
+      });
+    });
+  }
+
+  /** Runs an atomic read-modify-update inside the store-wide mutation queue. */
+  async updateWith(
+    id: string,
+    builder: (existing: CustomWidgetMeta) => UpdateCustomWidgetPatch,
+    options?: { reconcileBeforeRead?: boolean },
+  ): Promise<CustomWidgetMeta> {
+    const safeId = assertSafeWidgetId(id);
+    return this.enqueueStoreOp(async () => {
+      await this.load();
+      if (options?.reconcileBeforeRead && this.get(safeId) && this.pendingNativeUpdates.get(safeId) !== true) {
+        await this.reconcileFromNativeUnlocked(safeId);
+      }
+      const existing = this.require(safeId);
+      const patch = builder(cloneJson(existing));
+      return this.updateUnlocked(safeId, patch, {
+        skipReconcile: Boolean(options?.reconcileBeforeRead),
+      });
     });
   }
 
@@ -941,14 +1109,25 @@ export class CustomWidgetStore {
    * When `merge` is true, checks native action events after `updateTemplateActivity` so
    * overwritten actions trigger a re-merge retry while post-write actions adopt native state directly.
    */
-  async setState(id: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
+  async setState(
+    id: string,
+    state: SvgTemplateState,
+    merge = true,
+    options?: { expectedAppId?: string },
+  ): Promise<CustomWidgetMeta> {
     const safeId = assertSafeWidgetId(id);
-    return this.enqueueStoreOp(() => this.setStateUnlocked(safeId, state, merge));
+    return this.enqueueStoreOp(() => this.setStateUnlocked(safeId, state, merge, options?.expectedAppId));
   }
 
-  private async setStateUnlocked(safeId: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
+  private async setStateUnlocked(
+    safeId: string,
+    state: SvgTemplateState,
+    merge = true,
+    expectedAppId?: string,
+  ): Promise<CustomWidgetMeta> {
     await this.load();
-    const widget = this.require(safeId);
+    this.assertOwnedUnlocked(safeId, expectedAppId);
+    let widget = this.require(safeId);
     if (!merge) {
       return this.updateUnlocked(safeId, { state: cloneJson(state) });
     }
@@ -1030,13 +1209,14 @@ export class CustomWidgetStore {
                   ) {
                     // Events landed cleanly on top of our write; adopt the newer native snapshot directly.
                     if (this.pendingNativeUpdates.delete(safeId)) {
-                      this.savePendingNativeUpdates();
+                      await this.persistPendingNativeUpdatesBestEffort();
                     }
-                    widget.state = cloneJson(latestNative.state);
-                    widget.timers = cloneJson(latestNative.timers);
-                    widget.revision = latestNative.revision;
-                    widget.updatedAt = latestNative.updatedAt;
-                    await this.writeWidgetFile(widget);
+                    const staged = cloneJson(widget);
+                    staged.state = cloneJson(latestNative.state);
+                    staged.timers = cloneJson(latestNative.timers);
+                    staged.revision = latestNative.revision;
+                    staged.updatedAt = latestNative.updatedAt;
+                    widget = await this.commitWidgetUpdateUnlocked(safeId, staged);
                     await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
                     this.emit();
                     return widget;
@@ -1052,13 +1232,14 @@ export class CustomWidgetStore {
               }
             }
             if (this.pendingNativeUpdates.delete(safeId)) {
-              this.savePendingNativeUpdates();
+              await this.persistPendingNativeUpdatesBestEffort();
             }
-            widget.state = cloneJson(applied.state);
-            widget.timers = cloneJson(applied.timers);
-            widget.revision = applied.revision;
-            widget.updatedAt = applied.updatedAt;
-            await this.writeWidgetFile(widget);
+            const staged = cloneJson(widget);
+            staged.state = cloneJson(applied.state);
+            staged.timers = cloneJson(applied.timers);
+            staged.revision = applied.revision;
+            staged.updatedAt = applied.updatedAt;
+            widget = await this.commitWidgetUpdateUnlocked(safeId, staged);
             await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
             this.emit();
             return widget;
@@ -1082,9 +1263,10 @@ export class CustomWidgetStore {
     actionId: string,
     sourceId?: string,
     payload?: JsonObject,
+    options?: { expectedAppId?: string },
   ): Promise<{ widget: CustomWidgetMeta; event: SvgTemplateActionEvent }> {
     const safeId = assertSafeWidgetId(id);
-    return this.enqueueStoreOp(() => this.performActionUnlocked(safeId, actionId, sourceId, payload));
+    return this.enqueueStoreOp(() => this.performActionUnlocked(safeId, actionId, sourceId, payload, options?.expectedAppId));
   }
 
   private async performActionUnlocked(
@@ -1092,9 +1274,11 @@ export class CustomWidgetStore {
     actionId: string,
     sourceId?: string,
     payload?: JsonObject,
+    expectedAppId?: string,
   ): Promise<{ widget: CustomWidgetMeta; event: SvgTemplateActionEvent }> {
     await this.load();
-    const widget = this.require(safeId);
+    this.assertOwnedUnlocked(safeId, expectedAppId);
+    let widget = this.require(safeId);
     const pendingIncludeState = this.pendingNativeUpdates.get(safeId);
     if (pendingIncludeState !== undefined) {
       const flushed = await this.pushToNative(widget, { includeState: pendingIncludeState });
@@ -1102,15 +1286,16 @@ export class CustomWidgetStore {
         throw new Error(`Could not sync pending changes for widget "${widget.name}" before running "${actionId}".`);
       }
       if (this.pendingNativeUpdates.delete(safeId)) {
-        this.savePendingNativeUpdates();
+        await this.persistPendingNativeUpdatesBestEffort();
       }
+      const staged = cloneJson(widget);
       if (!pendingIncludeState) {
-        widget.state = cloneJson(flushed.state);
+        staged.state = cloneJson(flushed.state);
       }
-      widget.timers = cloneJson(flushed.timers);
-      widget.revision = flushed.revision;
-      widget.updatedAt = flushed.updatedAt;
-      await this.writeWidgetFile(widget);
+      staged.timers = cloneJson(flushed.timers);
+      staged.revision = flushed.revision;
+      staged.updatedAt = flushed.updatedAt;
+      widget = await this.commitWidgetUpdateUnlocked(safeId, staged);
     } else {
       await this.reconcileFromNativeUnlocked(safeId);
       const existing = await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }));
@@ -1126,115 +1311,154 @@ export class CustomWidgetStore {
       ...(payload ? { payload } : {}),
     });
 
-    widget.state = cloneJson(res.activity.state);
-    widget.timers = cloneJson(res.activity.timers);
-    widget.revision = res.activity.revision;
-    widget.updatedAt = res.activity.updatedAt;
-    await this.writeWidgetFile(widget);
+    const stagedAfter = cloneJson(widget);
+    stagedAfter.state = cloneJson(res.activity.state);
+    stagedAfter.timers = cloneJson(res.activity.timers);
+    stagedAfter.revision = res.activity.revision;
+    stagedAfter.updatedAt = res.activity.updatedAt;
+    widget = await this.commitWidgetUpdateUnlocked(safeId, stagedAfter);
     await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
     this.emit();
     return { widget, event: res.event };
   }
 
-  async delete(id: string): Promise<void> {
-    const safeId = assertSafeWidgetId(id);
-    return this.enqueueStoreOp(() => this.deleteUnlocked(safeId));
-  }
-
-  private async deleteUnlocked(safeId: string): Promise<void> {
-    await this.load();
-    const existing = this.get(safeId);
-    if (!existing) return;
-
-    const hasPendingState = this.pendingNativeUpdates.get(safeId) === true;
-    const preDeleteNative = !hasPendingState
-      ? (await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))).activity
-      : null;
-
-    let nativeCleaned = false;
+  private async tryEndNativeActivityUnlocked(safeId: string): Promise<boolean> {
     try {
       await this.kit.endTemplateActivity({ activityId: safeId });
-      nativeCleaned = true;
+      return true;
     } catch {
       try {
         const check = await this.kit.getTemplateActivity({ activityId: safeId });
-        if (!check.activity || check.activity.status !== 'active') {
-          nativeCleaned = true;
-        }
+        return !check.activity || check.activity.status !== 'active';
       } catch {
-        nativeCleaned = false;
+        return false;
       }
     }
-    if (!nativeCleaned) {
-      this.pendingNativeDeletes.add(safeId);
-      try {
-        await this.persistPendingNativeDeletesStrict();
-      } catch (persistError) {
-        this.pendingNativeDeletes.delete(safeId);
-        throw persistError;
+  }
+
+  private async rollbackNativeDeleteUnlocked(
+    safeId: string,
+    existing: CustomWidgetMeta,
+    hasPendingState: boolean,
+    preDeleteNative: SvgTemplateActivityRecord | null,
+  ): Promise<void> {
+    const staged = cloneJson(existing);
+    if (!hasPendingState) {
+      const postDeleteNative = (
+        await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))
+      ).activity;
+      const authoritativePre = preDeleteNative && preDeleteNative.status === 'active' ? preDeleteNative : null;
+      if (authoritativePre && (authoritativePre.revision > staged.revision || authoritativePre.updatedAt > staged.updatedAt)) {
+        staged.state = cloneJson(authoritativePre.state);
+        staged.timers = cloneJson(authoritativePre.timers);
+        staged.revision = Math.max(staged.revision, authoritativePre.revision);
+        staged.updatedAt = Math.max(staged.updatedAt, authoritativePre.updatedAt);
       }
+      if (postDeleteNative && postDeleteNative.revision > (authoritativePre?.revision ?? staged.revision) + 1) {
+        staged.state = cloneJson(postDeleteNative.state);
+      }
+    }
+    const restored = await this.pushToNative(staged, {
+      includeState: true,
+      isDefault: this.activeId === safeId,
+    });
+    if (restored) {
+      if (this.pendingNativeUpdates.delete(safeId)) {
+        await this.persistPendingNativeUpdatesBestEffort();
+      }
+      staged.timers = cloneJson(restored.timers);
+      staged.revision = restored.revision;
+      staged.updatedAt = restored.updatedAt;
+      await this.commitWidgetUpdateUnlocked(safeId, staged).catch(() => undefined);
+    } else {
+      this.pendingNativeUpdates.set(safeId, true);
+      await this.persistPendingNativeUpdatesStrict().catch(() => undefined);
+      await this.commitWidgetUpdateUnlocked(safeId, staged).catch(() => undefined);
+    }
+  }
+
+  async delete(id: string, options?: { expectedAppId?: string }): Promise<void> {
+    const safeId = assertSafeWidgetId(id);
+    return this.enqueueStoreOp(() => this.deleteUnlocked(safeId, options?.expectedAppId));
+  }
+
+  private async deleteUnlocked(safeId: string, expectedAppId?: string): Promise<void> {
+    await this.load();
+    const existing = this.get(safeId);
+    if (!existing) return;
+    if (expectedAppId !== undefined && existing.appId !== expectedAppId) {
+      throw new Error(`Widget "${safeId}" does not belong to this tool.`);
+    }
+
+    let journaled = false;
+    let journalError: unknown = null;
+    this.pendingNativeDeletes.add(safeId);
+    try {
+      await this.persistPendingNativeDeletesStrict();
+      journaled = true;
+    } catch (error) {
+      this.pendingNativeDeletes.delete(safeId);
+      journalError = error;
     }
 
     const prevWidgets = [...this.widgets];
-    try {
-      if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
-        await this.deleteWidgetDir(safeId);
-      }
-      this.widgets = this.widgets.filter((w) => w.id !== safeId);
-      if (this.useFallbackStorage) {
-        this.saveFallbackMap();
-      }
-    } catch (localError) {
-      this.widgets = prevWidgets;
-      if (!nativeCleaned && this.pendingNativeDeletes.delete(safeId)) {
-        await this.persistPendingNativeDeletesBestEffort();
-      }
-      if (nativeCleaned) {
-        if (!hasPendingState) {
-          const postDeleteNative = (
-            await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))
-          ).activity;
-          const authoritativePre = preDeleteNative && preDeleteNative.status === 'active' ? preDeleteNative : null;
-          if (authoritativePre && (authoritativePre.revision > existing.revision || authoritativePre.updatedAt > existing.updatedAt)) {
-            existing.state = cloneJson(authoritativePre.state);
-            existing.timers = cloneJson(authoritativePre.timers);
-            existing.revision = Math.max(existing.revision, authoritativePre.revision);
-            existing.updatedAt = Math.max(existing.updatedAt, authoritativePre.updatedAt);
-          }
-          if (postDeleteNative && postDeleteNative.revision > (authoritativePre?.revision ?? existing.revision) + 1) {
-            existing.state = cloneJson(postDeleteNative.state);
-          }
+    let nativeCleaned = false;
+    if (journaled) {
+      // WAL path: journal pending native delete first, remove local files, then end native.
+      // A failed local delete never ends running native Focus Timers or native state.
+      try {
+        if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
+          await this.deleteWidgetDir(safeId);
         }
-        const restored = await this.pushToNative(existing, {
-          includeState: true,
-          isDefault: this.activeId === safeId,
-        });
-        if (restored) {
-          if (this.pendingNativeUpdates.delete(safeId)) {
-            this.savePendingNativeUpdates();
-          }
-          existing.timers = cloneJson(restored.timers);
-          existing.revision = restored.revision;
-          existing.updatedAt = restored.updatedAt;
-          await this.writeWidgetFile(existing).catch(() => undefined);
-        } else {
-          this.pendingNativeUpdates.set(safeId, true);
-          this.savePendingNativeUpdates();
-          await this.writeWidgetFile(existing).catch(() => undefined);
+        this.widgets = this.widgets.filter((w) => w.id !== safeId);
+        if (this.useFallbackStorage) {
+          this.saveFallbackMap();
         }
+      } catch (localError) {
+        this.widgets = prevWidgets;
+        if (this.pendingNativeDeletes.delete(safeId)) {
+          await this.persistPendingNativeDeletesBestEffort();
+        }
+        throw localError;
       }
-      throw localError;
-    }
 
-    if (nativeCleaned) {
-      if (this.pendingNativeDeletes.delete(safeId)) {
-        await this.persistPendingNativeDeletesBestEffort();
+      nativeCleaned = await this.tryEndNativeActivityUnlocked(safeId);
+      if (nativeCleaned) {
+        if (this.pendingNativeDeletes.delete(safeId)) {
+          await this.persistPendingNativeDeletesBestEffort();
+        }
+        await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+      }
+    } else {
+      // Unjournaled fallback (e.g., ENOSPC + storage quota full): require native cleanup first
+      // so we never orphan an active native widget if local deletion later fails.
+      const hasPendingState = this.pendingNativeUpdates.get(safeId) === true;
+      const preDeleteNative = !hasPendingState
+        ? (await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))).activity
+        : null;
+      nativeCleaned = await this.tryEndNativeActivityUnlocked(safeId);
+      if (!nativeCleaned) {
+        throw journalError ?? new Error('Could not persist pending native widget deletion.');
+      }
+
+      try {
+        if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
+          await this.deleteWidgetDir(safeId);
+        }
+        this.widgets = this.widgets.filter((w) => w.id !== safeId);
+        if (this.useFallbackStorage) {
+          this.saveFallbackMap();
+        }
+      } catch (localError) {
+        this.widgets = prevWidgets;
+        await this.rollbackNativeDeleteUnlocked(safeId, existing, hasPendingState, preDeleteNative);
+        throw localError;
       }
       await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
     }
 
     if (this.pendingNativeUpdates.delete(safeId)) {
-      this.savePendingNativeUpdates();
+      await this.persistPendingNativeUpdatesBestEffort();
     }
     if (this.pendingActiveId === safeId) {
       this.pendingActiveId = null;
@@ -1287,17 +1511,23 @@ export class CustomWidgetStore {
         const local = this.get(remote.activityId);
         if (!local || this.pendingNativeUpdates.get(local.id) === true) continue;
         if (remote.revision > local.revision || remote.updatedAt > local.updatedAt) {
-          local.state = cloneJson(remote.state);
-          local.timers = cloneJson(remote.timers);
-          local.revision = remote.revision;
-          local.updatedAt = remote.updatedAt;
-          await this.writeWidgetFile(local);
-          changed.push(local);
+          const staged = cloneJson(local);
+          staged.state = cloneJson(remote.state);
+          staged.timers = cloneJson(remote.timers);
+          staged.revision = remote.revision;
+          staged.updatedAt = remote.updatedAt;
+          try {
+            const saved = await this.commitWidgetUpdateUnlocked(local.id, staged);
+            changed.push(saved);
+          } catch (error) {
+            console.warn(`[CustomWidgetStore] Failed to persist reconciled snapshot for widget "${local.id}":`, error);
+          }
         }
       }
-      if (changed.length) this.emit();
     } catch {
       // Off-device or unavailable plugin store.
+    } finally {
+      if (changed.length) this.emit();
     }
     return changed;
   }
@@ -1317,15 +1547,16 @@ export class CustomWidgetStore {
     }
   }
 
-  async acknowledgeEvents(eventIds: string[], activityId?: string): Promise<void> {
-    if (!eventIds.length && !activityId) return;
+  async acknowledgeEvents(eventIds: string[], activityId?: string): Promise<boolean> {
+    if (!eventIds.length && !activityId) return true;
     try {
       await this.kit.acknowledgeTemplateEvents({
         ...(eventIds.length ? { eventIds } : {}),
         ...(activityId ? { activityId } : {}),
       });
+      return true;
     } catch {
-      // Ignore off-device errors.
+      return false;
     }
   }
 

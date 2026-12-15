@@ -89,6 +89,12 @@ function parseSvgRootTag(svg: string): ParsedSvgRootTag | null {
       pos = commentEnd + 3;
       continue;
     }
+    if (svg.startsWith('<?', pos)) {
+      const piEnd = svg.indexOf('?>', pos + 2);
+      if (piEnd < 0) return null;
+      pos = piEnd + 2;
+      continue;
+    }
     if (svg[pos] === '<' && svg.slice(pos, pos + 4).toLowerCase() === '<svg') {
       const next = svg[pos + 4] ?? '';
       if (!next || isSvgWhitespace(next) || next === '>' || next === '/') {
@@ -197,13 +203,35 @@ export interface SvgViewBox {
   height: number;
 }
 
+const XML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: '\'',
+};
+
+function decodeXmlEntities(raw: string): string {
+  return raw.replace(/&(amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);/g, (full, entity: string) => {
+    if (entity in XML_NAMED_ENTITIES) return XML_NAMED_ENTITIES[entity];
+    const cp = entity.startsWith('#x')
+      ? Number.parseInt(entity.slice(2), 16)
+      : Number.parseInt(entity.slice(1), 10);
+    if (!Number.isInteger(cp) || cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      return full;
+    }
+    return String.fromCodePoint(cp);
+  });
+}
+
 /** Parses `<svg viewBox="minX minY w h">` if present and valid, falling back to `0 0 fallbackWidth fallbackHeight`. */
 export function parseSvgViewBox(svg: string, fallbackWidth: number, fallbackHeight: number): SvgViewBox {
   const safeW = Math.max(fallbackWidth, 1);
   const safeH = Math.max(fallbackHeight, 1);
   const fallback: SvgViewBox = { minX: 0, minY: 0, width: safeW, height: safeH };
   const root = parseSvgRootTag(String(svg ?? ''));
-  const raw = root?.attrs.get('viewbox')?.trim();
+  const rawAttr = root?.attrs.get('viewbox');
+  const raw = rawAttr ? decodeXmlEntities(rawAttr).trim() : '';
   if (!raw) return fallback;
   const tokens = raw.split(/[\s,]+/);
   if (tokens.length !== 4 || tokens.some((t) => !t)) return fallback;

@@ -905,10 +905,19 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     expect(nativeAfter?.state.goal).toBe(10);
   });
 
-  test('guards syncedActiveId in syncAll, ignores stale events if initial list fails, and serializes concurrent setState calls', async () => {
-    // 1) syncAll leaves syncedActiveId unset if native isDefault is false, so setActive repairs it.
+  test('guards syncedActiveId across failed syncAll, repairs stale flags on healthy syncAll, ignores stale events if initial list fails, and serializes concurrent setState calls', async () => {
+    // 1) If native repair fails during syncAll, syncedActiveId stays unset so setActive repairs it;
+    //    when native is healthy, syncAll repairs the stale false default flag automatically.
     const memFs1 = createMemoryFs();
-    const { counts, kit: activeSpyKit } = createSpyKit();
+    let failNativeRepair = false;
+    const baseSpy1 = createSpyKit();
+    const activeSpyKit: WidgetKitAdapter = {
+      ...baseSpy1.kit,
+      updateTemplateActivity: async (opts) => {
+        if (failNativeRepair) throw new Error('transient repair error');
+        return baseSpy1.kit.updateTemplateActivity(opts);
+      },
+    };
     const storeA = new CustomWidgetStore(memFs1.fs, activeSpyKit);
     await storeA.create({
       id: 'stale-default',
@@ -928,15 +937,22 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     };
     localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(rawStore));
 
-    counts.updateCalls = 0;
+    baseSpy1.counts.updateCalls = 0;
+    failNativeRepair = true;
     const storeB = new CustomWidgetStore(memFs1.fs, activeSpyKit);
     await storeB.syncAll();
-    expect(counts.updateCalls).toBe(0);
+    expect(baseSpy1.counts.updateCalls).toBe(0);
 
+    failNativeRepair = false;
     await storeB.setActive('stale-default');
-    expect(counts.updateCalls).toBe(1);
+    expect(baseSpy1.counts.updateCalls).toBe(1);
     const repaired = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'stale-default' })).activity;
     expect(repaired?.definition.metadata?.isDefault).toBe(true);
+
+    // Next healthy syncAll with matching flags skips updateTemplateActivity completely
+    baseSpy1.counts.updateCalls = 0;
+    await storeB.syncAll();
+    expect(baseSpy1.counts.updateCalls).toBe(0);
 
     // 2) Initial listTemplateEvents failure disables event replay so historical events are not re-applied on non-action revision jump.
     const memFs2 = createMemoryFs();
@@ -1341,7 +1357,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     }
 
     // 2) Simulated restart when both 'a' and 'b' are marked isDefault natively while 'b' is active:
-    //    syncAll skips updateTemplateActivity at startup, then setActive('b') repairs 'a'.
+    //    healthy syncAll flushes stale demotion on 'a', and a subsequent healthy sync performs 0 updates.
     const rawStore = JSON.parse(localStorage.getItem('capgo-widget-kit-preview-store-v2')!) as {
       activities: Record<string, { definition: { metadata?: Record<string, unknown> } }>;
     };
@@ -1351,11 +1367,13 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     updateCalls = 0;
     const restartedStore = new CustomWidgetStore(memFs.fs, kit);
     await restartedStore.syncAll();
-    expect(updateCalls).toBe(0);
-
-    await restartedStore.setActive('b');
+    expect(updateCalls).toBe(1);
     expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'a' })).activity?.definition.metadata?.isDefault).toBe(false);
     expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'b' })).activity?.definition.metadata?.isDefault).toBe(true);
+
+    updateCalls = 0;
+    await restartedStore.syncAll();
+    expect(updateCalls).toBe(0);
 
     // 3) Public reconcileFromNative serializes behind an in-flight setState mutation.
     callLog.length = 0;
@@ -1492,6 +1510,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       },
     };
     let activeListener = true;
+    const postedIds: string[] = [];
     const deliveredIds: string[] = [];
     const sendBridge = (data: unknown) => {
       for (const fn of messageHandlers) fn({ source: fakeWin, data });
@@ -1499,6 +1518,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     const fakeWin = {
       postMessage: (msg: { __mapp?: string; name?: string; payload?: { eventId?: string } }) => {
         if (msg.__mapp === 'event' && msg.name === 'widget.action' && msg.payload?.eventId) {
+          postedIds.push(msg.payload.eventId);
           if (!activeListener) {
             sendBridge({ __mapp: 'event-ack', name: 'widget.action', eventId: msg.payload.eventId, handled: false });
             return;
@@ -1519,6 +1539,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     try {
       sendBridge({ __mapp: 'subscribe', name: 'widget.action' });
       await bridge.flushWidgetEvents();
+      expect(postedIds).toHaveLength(1);
       expect(deliveredIds).toHaveLength(1);
       const stillPending = await customWidgetStore.listPendingEvents([batchWidgetId]);
       expect(stillPending).toHaveLength(1);
@@ -1527,6 +1548,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       activeListener = true;
       sendBridge({ __mapp: 'subscribe', name: 'widget.action' });
       await bridge.flushWidgetEvents();
+      expect(postedIds).toHaveLength(2);
       expect(deliveredIds).toHaveLength(2);
       expect(await customWidgetStore.listPendingEvents([batchWidgetId])).toHaveLength(0);
     } finally {
@@ -1676,7 +1698,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       setItemSpy.mockRestore();
     }
 
-    // syncAll emits onChange when per-widget scan adopts newer native state & bounded re-list recovers delayed event
+    // syncAll emits onChange when per-widget scan (after initial list) adopts newer native state & bounded re-list recovers delayed event
     await durableStore.create({
       id: 'gap-w',
       name: 'Gap Widget',
@@ -1684,13 +1706,25 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       definition: STARTER_WIDGETS[0].definition,
       state: { cups: 3, goal: 8 },
     });
-    const scanStore = new CustomWidgetStore(durableFs, durableKit);
+    let injectMidSyncTap = true;
+    const scanKit: WidgetKitAdapter = {
+      ...durableKit,
+      listTemplateActivities: async () => {
+        const initialSnapshot = await CapgoWidgetKit.listTemplateActivities();
+        if (injectMidSyncTap) {
+          injectMidSyncTap = false;
+          await CapgoWidgetKit.performTemplateAction({ activityId: 'gap-w', actionId: 'add-cup', sourceId: 'add-cup' });
+        }
+        return initialSnapshot;
+      },
+    };
+    const scanStore = new CustomWidgetStore(durableFs, scanKit);
     await scanStore.load();
     let scanEmits = 0;
     const unsubScan = scanStore.onChange(() => { scanEmits += 1; });
-    await CapgoWidgetKit.performTemplateAction({ activityId: 'gap-w', actionId: 'add-cup', sourceId: 'add-cup' });
     await scanStore.syncAll();
     expect(scanEmits).toBeGreaterThanOrEqual(1);
+    expect(scanStore.require('gap-w').state.cups).toBe(4);
     unsubScan();
 
     delayedEventAvailable = true;
@@ -2026,11 +2060,12 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     await restartedAfterFullDisk.load();
     expect(restartedAfterFullDisk.get('enospc-del-w')?.name).toBe('Full Disk Widget');
 
-    // 10) Failed local delete rollback preserves newer native state AND honors queued pending state updates
+    // 10) WAL delete failure (rmdir throws while journaled) leaves running native widget & state untouched
     localStorage.clear();
     const delRollbackMem = createMemoryFs();
     let failDelRollbackRmdir = false;
     let failDelRollbackNativeUpdate = false;
+    let endActivityCalls = 0;
     const delRollbackFs = {
       ...delRollbackMem.fs,
       rmdir: async (opts: { path: string }) => {
@@ -2040,6 +2075,10 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     };
     const delRollbackKit: WidgetKitAdapter = {
       ...createSpyKit().kit,
+      endTemplateActivity: async (opts) => {
+        endActivityCalls += 1;
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
       updateTemplateActivity: async (opts) => {
         if (failDelRollbackNativeUpdate) throw new Error('native update unavailable');
         return CapgoWidgetKit.updateTemplateActivity(opts);
@@ -2059,9 +2098,10 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       actionId: 'add-cup',
       sourceId: 'add-cup',
     });
+    endActivityCalls = 0;
     failDelRollbackRmdir = true;
     await expect(delRollbackStore.delete('rollback-native-w')).rejects.toThrow('Permission denied');
-    expect(delRollbackStore.require('rollback-native-w').state.cups).toBe(3);
+    expect(endActivityCalls).toBe(0);
     const nativeAfterAdvanceRollback = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'rollback-native-w' })).activity;
     expect(nativeAfterAdvanceRollback?.status).toBe('active');
     expect(nativeAfterAdvanceRollback?.state.cups).toBe(3);
@@ -2083,10 +2123,9 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     failDelRollbackRmdir = true;
     await expect(delRollbackStore.delete('rollback-queued-w')).rejects.toThrow('Permission denied');
     expect(delRollbackStore.require('rollback-queued-w').state.cups).toBe(10);
-    const nativeAfterQueuedRollback = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'rollback-queued-w' })).activity;
-    expect(nativeAfterQueuedRollback?.status).toBe('active');
-    expect(nativeAfterQueuedRollback?.state.cups).toBe(10);
     failDelRollbackRmdir = false;
+    await delRollbackStore.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'rollback-queued-w' })).activity?.state.cups).toBe(10);
   });
 
   test('retries pending activation across restart, serializes widget.set omitted fields via upsertWith, and preserves late action / failed restore across delete rollback', async () => {
@@ -2184,14 +2223,21 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     expect(delayedUpsertStore.require('atomic-upsert-w').name).toBe('Updated Name');
     expect(delayedUpsertStore.require('atomic-upsert-w').backgroundColor).toBe('#222222');
 
-    // 3) Late Home Screen action between preDeleteNative read and endTemplateActivity is preserved on rmdir rollback
+    // 3) Unjournaled fallback delete rollback preserves late Home Screen action & failed-restore disk state
     localStorage.clear();
     const lateMem = createMemoryFs();
     let injectLateTap = true;
-    let failLateRmdir = true;
+    let failLateRmdir = false;
     let failLateRestore = false;
+    let failLateJournalWrite = false;
     const lateFs = {
       ...lateMem.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failLateJournalWrite && opts.path === 'mapp/widgets-pending-deletes.json') {
+          throw new Error('Quota full');
+        }
+        return lateMem.fs.writeFile(opts);
+      },
       rmdir: async (opts: { path: string }) => {
         if (failLateRmdir) throw new Error('Permission denied');
         return lateMem.fs.rmdir(opts);
@@ -2223,12 +2269,24 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       definition: STARTER_WIDGETS[0].definition,
       state: { cups: 2, goal: 8 },
     });
-    await expect(lateStore.delete('late-tap-w')).rejects.toThrow('Permission denied');
-    expect(lateStore.require('late-tap-w').state.cups).toBe(3);
-    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'late-tap-w' })).activity?.state.cups).toBe(3);
-    failLateRmdir = false;
+    failLateRmdir = true;
+    failLateJournalWrite = true;
+    const origSetItem1 = localStorage.setItem.bind(localStorage);
+    const lsBlockDel = spyOn(localStorage, 'setItem').mockImplementation((key: string, val: string) => {
+      if (key === 'forgr_pending_widget_deletes_v1') throw new Error('QuotaExceededError');
+      origSetItem1(key, val);
+    });
+    try {
+      await expect(lateStore.delete('late-tap-w')).rejects.toThrow('Permission denied');
+      expect(lateStore.require('late-tap-w').state.cups).toBe(3);
+      expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'late-tap-w' })).activity?.state.cups).toBe(3);
+    } finally {
+      lsBlockDel.mockRestore();
+      failLateRmdir = false;
+      failLateJournalWrite = false;
+    }
 
-    // 4) Failed native restore during delete rollback still persists newer state to disk and recovers on restart syncAll()
+    // 4) Unjournaled failed native restore during delete rollback persists newer state to disk and recovers on syncAll()
     await lateStore.create({
       id: 'fail-restore-w',
       name: 'Fail Restore',
@@ -2244,17 +2302,425 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     });
     failLateRmdir = true;
     failLateRestore = true;
-    await expect(lateStore.delete('fail-restore-w')).rejects.toThrow('Permission denied');
-    const diskSaved = JSON.parse(lateMem.files.get('mapp/widgets/fail-restore-w/widget.json')!) as { state: { cups: number } };
-    expect(diskSaved.state.cups).toBe(3);
+    failLateJournalWrite = true;
+    const origSetItem2 = localStorage.setItem.bind(localStorage);
+    const lsBlockDel2 = spyOn(localStorage, 'setItem').mockImplementation((key: string, val: string) => {
+      if (key === 'forgr_pending_widget_deletes_v1') throw new Error('QuotaExceededError');
+      origSetItem2(key, val);
+    });
+    try {
+      await expect(lateStore.delete('fail-restore-w')).rejects.toThrow('Permission denied');
+      const diskSaved = JSON.parse(lateMem.files.get('mapp/widgets/fail-restore-w/widget.json')!) as { state: { cups: number } };
+      expect(diskSaved.state.cups).toBe(3);
+    } finally {
+      lsBlockDel2.mockRestore();
+      failLateRmdir = false;
+      failLateRestore = false;
+      failLateJournalWrite = false;
+    }
 
-    failLateRmdir = false;
-    failLateRestore = false;
     const restartedLateStore = new CustomWidgetStore(lateFs, lateKit);
     await restartedLateStore.syncAll();
     expect(restartedLateStore.require('fail-restore-w').state.cups).toBe(3);
     const nativeRecovered = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'fail-restore-w' })).activity;
     expect(nativeRecovered?.status).toBe('active');
     expect(nativeRecovered?.state.cups).toBe(3);
+  });
+
+  test('resolves all CodeRabbit ec0c363 review findings and Codex active-reselection edge case', async () => {
+    const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+    // [1] Reselecting already-synced active widget A clears pending activation of B
+    localStorage.clear();
+    const reselectMem = createMemoryFs();
+    let failReselectStart = false;
+    const reselectKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      startTemplateWidget: async (opts) => {
+        if (failReselectStart) throw new Error('native offline');
+        return CapgoWidgetKit.startTemplateWidget(opts);
+      },
+    };
+    const reselectStore = new CustomWidgetStore(reselectMem.fs, reselectKit);
+    await reselectStore.create({
+      id: 'reselect-a',
+      name: 'Widget A',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: true,
+    });
+    failReselectStart = true;
+    await reselectStore.create({
+      id: 'reselect-b',
+      name: 'Widget B',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+      activate: true,
+    });
+    await reselectStore.setActive('reselect-a');
+
+    failReselectStart = false;
+    const reselectRestarted = new CustomWidgetStore(reselectMem.fs, reselectKit);
+    await reselectRestarted.syncAll();
+    expect(reselectRestarted.getActiveId()).toBe('reselect-a');
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'reselect-a' })).activity?.definition.metadata?.isDefault).toBe(true);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'reselect-b' })).activity?.definition.metadata?.isDefault).toBe(false);
+
+    // [3] State-only AI update_widget inside updateWith preserves concurrent mini-app layout changes
+    localStorage.clear();
+    customWidgetStore.resetMemoryOnly();
+    const layoutApp = makeAppCtx('layoutRace', 'Layout Tool');
+    await cap('widget.set').run({
+      name: 'Race Widget',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><rect width="170" height="170" fill="#111"/></svg>',
+      state: { cups: 1 },
+    }, layoutApp);
+    const updatedSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><rect width="170" height="170" fill="#222"/><circle cx="85" cy="85" r="40"/></svg>';
+    await Promise.all([
+      cap('widget.set').run({ svg: updatedSvg }, layoutApp),
+      runTool('update_widget', { id: 'app-layoutRace', state_json: JSON.stringify({ cups: 9 }) }, {
+        openApp: async () => undefined,
+        settle: async () => undefined,
+      }),
+    ]);
+    const finalLayoutWidget = customWidgetStore.require('app-layoutRace');
+    expect(finalLayoutWidget.state.cups).toBe(9);
+    expect(finalLayoutWidget.definition.layouts.homeScreen?.svg).toContain('circle');
+
+    // [4] Failed acknowledgeEvents retries on next flushWidgetEvents without redelivering to listeners
+    localStorage.clear();
+    customWidgetStore.resetMemoryOnly();
+    const ackCapCtx = makeAppCtx('ackRetryApp', 'Ack Retry');
+    const setCap = widgetCapGroup.capabilities.find((c) => c.name === 'widget.set')!;
+    await setCap.run({
+      name: 'Ack Retry Widget',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="10" y="40">{{state.n}}</text></svg>',
+      hotspots: [{ id: 'tap', actionId: 'inc', x: 0, y: 0, width: 170, height: 170, label: 'Inc', role: 'button' }],
+      actions: [{ id: 'inc', patches: [{ op: 'increment', path: 'n', amount: 1 }] }],
+      state: { n: 0 },
+    }, ackCapCtx);
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'app-ackRetryApp', actionId: 'inc', sourceId: 'tap' });
+
+    const origAck = customWidgetStore.acknowledgeEvents.bind(customWidgetStore);
+    let failAck = true;
+    const ackSpy = spyOn(customWidgetStore, 'acknowledgeEvents').mockImplementation(async (...args) => {
+      if (failAck) return false;
+      return origAck(...args);
+    });
+    const prevWinAck = (globalThis as unknown as { window?: unknown }).window;
+    const ackHandlers = new Set<(e: { source: unknown; data: unknown }) => void>();
+    (globalThis as unknown as { window: unknown }).window = {
+      addEventListener: (ev: string, fn: (e: { source: unknown; data: unknown }) => void) => {
+        if (ev === 'message') ackHandlers.add(fn);
+      },
+      removeEventListener: (ev: string, fn: (e: { source: unknown; data: unknown }) => void) => {
+        if (ev === 'message') ackHandlers.delete(fn);
+      },
+    };
+    const ackPosted: string[] = [];
+    const sendAckBridge = (data: unknown) => {
+      for (const fn of ackHandlers) fn({ source: ackFakeWin, data });
+    };
+    const ackFakeWin = {
+      postMessage: (msg: { __mapp?: string; name?: string; payload?: { eventId?: string } }) => {
+        if (msg.__mapp === 'event' && msg.name === 'widget.action' && msg.payload?.eventId) {
+          ackPosted.push(msg.payload.eventId);
+          sendAckBridge({ __mapp: 'event-ack', name: 'widget.action', eventId: msg.payload.eventId, handled: true });
+        }
+      },
+    };
+    const ackBridge = new AppBridge({ contentWindow: ackFakeWin } as unknown as HTMLIFrameElement, ackCapCtx.app, {
+      requestSecret: async () => ({ saved: false }),
+      goHome: () => undefined,
+      openEditor: () => undefined,
+      openSwitcher: () => undefined,
+    });
+    try {
+      sendAckBridge({ __mapp: 'subscribe', name: 'widget.action' });
+      await ackBridge.flushWidgetEvents();
+      expect(ackPosted).toHaveLength(1);
+      expect(await customWidgetStore.listPendingEvents(['app-ackRetryApp'])).toHaveLength(1);
+
+      failAck = false;
+      await ackBridge.flushWidgetEvents();
+      expect(ackPosted).toHaveLength(1);
+      expect(await customWidgetStore.listPendingEvents(['app-ackRetryApp'])).toHaveLength(0);
+    } finally {
+      ackBridge.dispose();
+      ackSpy.mockRestore();
+      if (prevWinAck === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+      else (globalThis as unknown as { window?: unknown }).window = prevWinAck;
+    }
+
+    // [5] Queued ownership reassignment invalidates queued setState / perform / remove and stops events
+    localStorage.clear();
+    customWidgetStore.resetMemoryOnly();
+    const ownerCtxA = makeAppCtx('ownA', 'Owner A');
+    const ownerCtxB = makeAppCtx('ownB', 'Owner B');
+    await setCap.run({
+      id: 'shared-own-id',
+      name: 'Owned A',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="10" y="40">{{state.n}}</text></svg>',
+      hotspots: [{ id: 'tap', actionId: 'inc', x: 0, y: 0, width: 170, height: 170, label: 'Inc', role: 'button' }],
+      actions: [{ id: 'inc', patches: [{ op: 'increment', path: 'n', amount: 1 }] }],
+      state: { n: 0 },
+    }, ownerCtxA);
+    const createdOwnedId = resolveAppWidgetId(ownerCtxA, 'shared-own-id');
+    await CapgoWidgetKit.performTemplateAction({ activityId: createdOwnedId, actionId: 'inc', sourceId: 'tap' });
+    const eventsBeforeAck = await customWidgetStore.listPendingEvents([createdOwnedId]);
+    expect(eventsBeforeAck).toHaveLength(1);
+
+    const captureErr = (p: Promise<unknown>) => p.then(() => null, (e) => (e instanceof Error ? e.message : String(e)));
+    const slowReassign = customWidgetStore.update(createdOwnedId, { appId: 'ownB' });
+    const queuedStateErr = captureErr(cap('widget.setState').run({ state: { n: 99 }, opts: { id: createdOwnedId } }, ownerCtxA));
+    const queuedPerformErr = captureErr(cap('widget.perform').run({ actionId: 'inc', opts: { id: createdOwnedId } }, ownerCtxA));
+    const queuedRemoveErr = captureErr(cap('widget.remove').run({ id: createdOwnedId }, ownerCtxA));
+    const queuedEventsErr = captureErr(cap('widget.events').run({ id: createdOwnedId }, ownerCtxA));
+    const [, stateErr, performErr, removeErr, eventsErr] = await Promise.all([
+      slowReassign,
+      queuedStateErr,
+      queuedPerformErr,
+      queuedRemoveErr,
+      queuedEventsErr,
+    ]);
+    expect(stateErr).toContain('does not belong');
+    expect(performErr).toContain('does not belong');
+    expect(removeErr).toContain('does not belong');
+    expect(eventsErr).toContain('does not belong');
+    await cap('widget.ack').run({ eventIds: [eventsBeforeAck[0].eventId] }, ownerCtxA);
+    expect(await customWidgetStore.listPendingEvents([createdOwnedId])).toHaveLength(1);
+    expect(customWidgetStore.require(createdOwnedId).appId).toBe(ownerCtxB.app.id);
+
+    // [7] Disk-backed failed native update persists to mapp/widgets-pending-updates.json when localStorage throws; rejects when all durable stores fail
+    localStorage.clear();
+    const pendUpdMem = createMemoryFs();
+    let failPendUpdNative = true;
+    const pendUpdKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      updateTemplateActivity: async (opts) => {
+        if (failPendUpdNative) throw new Error('native offline');
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const pendUpdStore = new CustomWidgetStore(pendUpdMem.fs, pendUpdKit);
+    await pendUpdStore.create({
+      id: 'pend-upd-w',
+      name: 'Pending Update Disk',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    const origSetItem3 = localStorage.setItem.bind(localStorage);
+    const lsThrowPendUpd = spyOn(localStorage, 'setItem').mockImplementation((key: string, val: string) => {
+      if (key === 'forgr_pending_widget_updates_v1') throw new Error('QuotaExceededError');
+      origSetItem3(key, val);
+    });
+    try {
+      await pendUpdStore.update('pend-upd-w', { name: 'Edited Offline Name' });
+      expect(pendUpdMem.files.has('mapp/widgets-pending-updates.json')).toBe(true);
+    } finally {
+      lsThrowPendUpd.mockRestore();
+    }
+    localStorage.removeItem('forgr_pending_widget_updates_v1');
+    failPendUpdNative = false;
+    const pendUpdRestarted = new CustomWidgetStore(pendUpdMem.fs, pendUpdKit);
+    await pendUpdRestarted.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'pend-upd-w' })).activity?.definition.metadata?.name).toBe('Edited Offline Name');
+
+    // When all durable stores fail for pendingNativeUpdates in fallback mode, update() rejects
+    const fbPendUpdStore = new CustomWidgetStore({
+      readdir: async () => { throw new Error('IndexedDB unavailable'); },
+      readFile: async () => ({ data: '' }),
+      writeFile: async () => ({ uri: 'file://unused' }),
+      rmdir: async () => undefined,
+    }, pendUpdKit);
+    await fbPendUpdStore.create({
+      id: 'fb-pend-upd-w',
+      name: 'FB Pending',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    failPendUpdNative = true;
+    const origSetItem4 = localStorage.setItem.bind(localStorage);
+    const lsThrowPendUpd2 = spyOn(localStorage, 'setItem').mockImplementation((key: string, val: string) => {
+      if (key === 'forgr_pending_widget_updates_v1') throw new Error('QuotaExceededError');
+      origSetItem4(key, val);
+    });
+    try {
+      await expect(fbPendUpdStore.update('fb-pend-upd-w', { name: 'Should Reject' })).rejects.toThrow('QuotaExceededError');
+    } finally {
+      lsThrowPendUpd2.mockRestore();
+      failPendUpdNative = false;
+    }
+
+    // [8] Failed promotion of replacement default B after deleting A is repaired on next healthy syncAll()
+    localStorage.clear();
+    const repDefMem = createMemoryFs();
+    let failPromB = false;
+    const repDefKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      updateTemplateActivity: async (opts) => {
+        if (failPromB && opts.activityId === 'rep-b') throw new Error('promote B failed');
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const repDefStore = new CustomWidgetStore(repDefMem.fs, repDefKit);
+    await repDefStore.create({
+      id: 'rep-b',
+      name: 'Rep B',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: false,
+    });
+    await repDefStore.create({
+      id: 'rep-a',
+      name: 'Rep A',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+      activate: true,
+    });
+    failPromB = true;
+    await repDefStore.delete('rep-a');
+    expect(repDefStore.getActiveId()).toBe('rep-b');
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'rep-b' })).activity?.definition.metadata?.isDefault).toBe(false);
+
+    failPromB = false;
+    const repDefRestarted = new CustomWidgetStore(repDefMem.fs, repDefKit);
+    await repDefRestarted.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'rep-b' })).activity?.definition.metadata?.isDefault).toBe(true);
+
+    // [9] Failed writeWidgetFile during reconcileFromNative / syncAll keeps that widget retryable while earlier saved widgets emit
+    localStorage.clear();
+    const partialMem = createMemoryFs();
+    let failWritePartial = false;
+    const partialFs = {
+      ...partialMem.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failWritePartial && opts.path.includes('partial-fail')) throw new Error('disk write failed');
+        return partialMem.fs.writeFile(opts);
+      },
+    };
+    const partialStore = new CustomWidgetStore(partialFs, CapgoWidgetKit);
+    await partialStore.create({
+      id: 'partial-ok',
+      name: 'Partial OK',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    await partialStore.create({
+      id: 'partial-fail',
+      name: 'Partial Fail',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    await delay();
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'partial-ok', actionId: 'add-cup', sourceId: 'add-cup' });
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'partial-fail', actionId: 'add-cup', sourceId: 'add-cup' });
+
+    failWritePartial = true;
+    let partialEmits = 0;
+    const unsubPartial = partialStore.onChange(() => { partialEmits += 1; });
+    await partialStore.reconcileFromNative();
+    expect(partialEmits).toBe(1);
+    expect(partialStore.require('partial-ok').state.cups).toBe(1);
+    expect(partialStore.require('partial-fail').state.cups).toBe(0);
+
+    failWritePartial = false;
+    await partialStore.reconcileFromNative();
+    expect(partialEmits).toBe(2);
+    expect(partialStore.require('partial-fail').state.cups).toBe(1);
+    unsubPartial();
+
+    // [11] Failed update() attaching appId to unlinked widget leaves appId absent on live record
+    localStorage.clear();
+    const attachMem = createMemoryFs();
+    let failAttachWrite = false;
+    const attachFs = {
+      ...attachMem.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failAttachWrite && opts.path.includes('unlinked-w')) throw new Error('write error');
+        return attachMem.fs.writeFile(opts);
+      },
+    };
+    const attachStore = new CustomWidgetStore(attachFs, CapgoWidgetKit);
+    await attachStore.create({
+      id: 'unlinked-w',
+      name: 'Unlinked',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    failAttachWrite = true;
+    await expect(attachStore.update('unlinked-w', { appId: 'some-app' })).rejects.toThrow('write error');
+    expect('appId' in attachStore.require('unlinked-w')).toBe(false);
+    expect(attachStore.require('unlinked-w').appId).toBeUndefined();
+    failAttachWrite = false;
+
+    // [12] Failed rmdir during delete() of running Focus Timer preserves timer status and endsAt natively
+    localStorage.clear();
+    const timerMem = createMemoryFs();
+    let failTimerRmdir = false;
+    let timerEndCalls = 0;
+    const timerFs = {
+      ...timerMem.fs,
+      rmdir: async (opts: { path: string }) => {
+        if (failTimerRmdir) throw new Error('rmdir failed');
+        return timerMem.fs.rmdir(opts);
+      },
+    };
+    const timerKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      endTemplateActivity: async (opts) => {
+        timerEndCalls += 1;
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
+    };
+    const timerStore = new CustomWidgetStore(timerFs, timerKit);
+    const focusTpl = STARTER_WIDGETS.find((w) => w.key === 'focus-timer')!;
+    await timerStore.create({
+      id: 'timer-wal-w',
+      name: 'Focus WAL',
+      size: 'small',
+      definition: focusTpl.definition,
+      state: focusTpl.state,
+    });
+    await timerStore.performAction('timer-wal-w', 'toggle-timer', 'toggle');
+    const beforeDelTimer = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'timer-wal-w' })).activity?.timers.focus;
+    expect(beforeDelTimer?.status).toBe('running');
+    expect(typeof beforeDelTimer?.startedAt).toBe('number');
+
+    failTimerRmdir = true;
+    timerEndCalls = 0;
+    await expect(timerStore.delete('timer-wal-w')).rejects.toThrow('rmdir failed');
+    expect(timerEndCalls).toBe(0);
+    const afterDelTimer = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'timer-wal-w' })).activity?.timers.focus;
+    expect(afterDelTimer?.status).toBe('running');
+    expect(afterDelTimer?.startedAt).toBe(beforeDelTimer?.startedAt);
+    failTimerRmdir = false;
+
+    // [13] & [14] parseSvgViewBox & ensureSvgRoot skip XML PIs and decode XML character references
+    const piSvg = '<?xml version="1.0"?><?note <svg viewBox="100 0 170 170"> ?><svg viewBox="&#49;0 0 170 170"><rect width="170" height="170"/></svg>';
+    expect(parseSvgViewBox(piSvg, 360, 170)).toEqual({ minX: 10, minY: 0, width: 170, height: 170 });
+
+    const piMissingVb = '<?note <svg viewBox="100 0 170 170"> ?><svg><rect width="170" height="170"/></svg>';
+    const fixedPi = ensureSvgRoot(piMissingVb, 170, 170);
+    expect(fixedPi.startsWith('<?note <svg viewBox="100 0 170 170"> ?><svg ')).toBe(true);
+    expect(fixedPi).toContain('viewBox="0 0 170 170"');
+    expect(parseSvgViewBox('<?xml version="1.0"?><svg viewBox="&#x31;0 &#50;0 170 170"/>', 100, 100)).toEqual({
+      minX: 10,
+      minY: 20,
+      width: 170,
+      height: 170,
+    });
   });
 });

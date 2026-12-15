@@ -318,10 +318,35 @@ public class ForgrCustomWidget extends AppWidgetProvider {
     }
 
     private static int parseColor(String hex) {
+        int fallback = Color.parseColor("#1C1C1E");
+        if (hex == null) return fallback;
+        String clean = hex.trim();
+        if (clean.startsWith("#")) {
+            clean = clean.substring(1);
+        }
+        int len = clean.length();
+        if (len != 3 && len != 6 && len != 8) return fallback;
+        for (int i = 0; i < len; i++) {
+            if (Character.digit(clean.charAt(i), 16) < 0) return fallback;
+        }
         try {
-            return Color.parseColor(hex);
+            if (len == 3) {
+                int r = Character.digit(clean.charAt(0), 16) * 17;
+                int g = Character.digit(clean.charAt(1), 16) * 17;
+                int b = Character.digit(clean.charAt(2), 16) * 17;
+                return Color.rgb(r, g, b);
+            }
+            if (len == 6) {
+                return Color.parseColor("#" + clean);
+            }
+            long rgba = Long.parseLong(clean, 16);
+            int r = (int) ((rgba >> 24) & 0xFF);
+            int g = (int) ((rgba >> 16) & 0xFF);
+            int b = (int) ((rgba >> 8) & 0xFF);
+            int a = (int) (rgba & 0xFF);
+            return Color.argb(a, r, g, b);
         } catch (IllegalArgumentException error) {
-            return Color.parseColor("#1C1C1E");
+            return fallback;
         }
     }
 }

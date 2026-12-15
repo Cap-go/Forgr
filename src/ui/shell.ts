@@ -1792,15 +1792,19 @@ export class Shell {
     });
 
     this.showModal((close) => {
-      closeModal = () => {
-        this.runModalCleanup();
-        close();
-      };
-      this.modalCleanup = () => {
+      const cleanupThisModal = () => {
         window.clearInterval(timerId);
         timerId = 0;
         unsubStore();
+        if (this.modalCleanup === cleanupThisModal) {
+          this.modalCleanup = null;
+        }
       };
+      closeModal = () => {
+        cleanupThisModal();
+        close();
+      };
+      this.modalCleanup = cleanupThisModal;
       paint();
       return [
         h('header', { class: 'modal-nav' },

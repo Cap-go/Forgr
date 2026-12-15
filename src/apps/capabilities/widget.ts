@@ -143,7 +143,9 @@ export const widget: CapabilityGroup = {
         const existing = ownedWidgetOrNull(ctx, id);
         if (!existing) throw new Error(`Widget "${id}" does not exist yet. Call mapp.widget.set first.`);
         const nextState = assertPlainStateObject(args.state, 'state');
-        const updated = await customWidgetStore.setState(id, nextState, opts.merge !== false);
+        const updated = await customWidgetStore.setState(id, nextState, opts.merge !== false, {
+          expectedAppId: ctx.app.id,
+        });
         return {
           id: updated.id,
           revision: updated.revision,
@@ -186,20 +188,26 @@ export const widget: CapabilityGroup = {
           const widgetRecord = ownedWidgetOrNull(ctx, id);
           if (!widgetRecord) return { events: [] };
           await customWidgetStore.reconcileFromNative(id);
+          if (!ownedWidgetOrNull(ctx, id)) return { events: [] };
           ownedIds = [id];
         } else {
-          const owned = customWidgetStore.forApp(ctx.app.id);
-          if (!owned.length) return { events: [] };
+          if (!customWidgetStore.forApp(ctx.app.id).length) return { events: [] };
           await customWidgetStore.reconcileFromNative();
-          ownedIds = owned.map((w) => w.id);
+          const ownedAfter = customWidgetStore.forApp(ctx.app.id);
+          if (!ownedAfter.length) return { events: [] };
+          ownedIds = ownedAfter.map((w) => w.id);
         }
         const unacknowledgedOnly = args.unacknowledgedOnly !== false;
-        const ownedSet = new Set(ownedIds);
         const { events } = await CapgoWidgetKit.listTemplateEvents({
           ...(ownedIds.length === 1 ? { activityId: ownedIds[0] } : {}),
           unacknowledgedOnly,
         }).catch(() => ({ events: [] }));
-        return { events: events.filter((e) => ownedSet.has(e.activityId)) };
+        const stillOwnedSet = new Set(
+          requestedId
+            ? (ownedWidgetOrNull(ctx, ownedIds[0]) ? [ownedIds[0]] : [])
+            : customWidgetStore.forApp(ctx.app.id).map((w) => w.id),
+        );
+        return { events: events.filter((e) => stillOwnedSet.has(e.activityId)) };
       },
     },
     {
@@ -214,12 +222,16 @@ export const widget: CapabilityGroup = {
           const requested = args.eventIds.filter((id): id is string => typeof id === 'string' && id.length > 0);
           if (!requested.length) return true;
           const pending = await customWidgetStore.listPendingEvents(ownedIds);
-          const allowedEventIds = new Set(pending.map((e) => e.eventId));
+          const currentOwnedSet = new Set(customWidgetStore.forApp(ctx.app.id).map((w) => w.id));
+          const allowedEventIds = new Set(
+            pending.filter((e) => currentOwnedSet.has(e.activityId)).map((e) => e.eventId),
+          );
           const safeIds = requested.filter((id) => allowedEventIds.has(id));
           await customWidgetStore.acknowledgeEvents(safeIds);
           return true;
         }
         for (const id of ownedIds) {
+          if (customWidgetStore.get(id)?.appId !== ctx.app.id) continue;
           await customWidgetStore.acknowledgeEvents([], id);
         }
         return true;
@@ -240,7 +252,9 @@ export const widget: CapabilityGroup = {
         const payload = opts.payload && typeof opts.payload === 'object' && !Array.isArray(opts.payload)
           ? (opts.payload as JsonObject)
           : undefined;
-        const result = await customWidgetStore.performAction(id, actionId, sourceId, payload);
+        const result = await customWidgetStore.performAction(id, actionId, sourceId, payload, {
+          expectedAppId: ctx.app.id,
+        });
         return {
           state: result.widget.state,
           timers: result.widget.timers,
@@ -256,7 +270,7 @@ export const widget: CapabilityGroup = {
         await customWidgetStore.load();
         const id = resolveAppWidgetId(ctx, optStr(args, 'id'));
         const existing = ownedWidgetOrNull(ctx, id);
-        if (existing) await customWidgetStore.delete(id);
+        if (existing) await customWidgetStore.delete(id, { expectedAppId: ctx.app.id });
         return true;
       },
     },

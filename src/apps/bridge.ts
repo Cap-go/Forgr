@@ -36,6 +36,7 @@ export class AppBridge {
   private flushingWidgets: Promise<void> | null = null;
   private readonly pendingEventAcks = new Map<string, (handled: boolean) => void>();
   private readonly deliveredWidgetEvents = new Set<string>();
+  private readonly pendingAckRetry = new Map<string, string>();
   private readonly onMessage = (event: MessageEvent): void => {
     if (event.source !== this.frame.contentWindow) return;
     void this.handle(event.data as BridgeMessage);
@@ -163,16 +164,33 @@ export class AppBridge {
   private async flushWidgetEventsOnce(): Promise<void> {
     if (this.disposed || !this.widgetSubscribed) return;
     await customWidgetStore.load();
-    const owned = customWidgetStore.forApp(this.app.id);
-    if (!owned.length) return;
+    for (const [eventId, activityId] of [...this.pendingAckRetry]) {
+      if (this.disposed) return;
+      if (customWidgetStore.get(activityId)?.appId !== this.app.id) {
+        this.pendingAckRetry.delete(eventId);
+        continue;
+      }
+      if (await customWidgetStore.acknowledgeEvents([eventId])) {
+        this.pendingAckRetry.delete(eventId);
+      }
+    }
+    if (!customWidgetStore.forApp(this.app.id).length) return;
     await customWidgetStore.reconcileFromNative();
+    const owned = customWidgetStore.forApp(this.app.id);
+    if (!owned.length || this.disposed || !this.widgetSubscribed) return;
     const pending = await customWidgetStore.listPendingEvents(owned.map((w) => w.id));
     if (!pending.length || this.disposed || !this.widgetSubscribed) return;
 
     const sorted = [...pending].sort((a, b) => a.createdAt - b.createdAt);
     for (const ev of sorted) {
       if (this.disposed || !this.widgetSubscribed) break;
-      if (this.deliveredWidgetEvents.has(ev.eventId)) continue;
+      if (customWidgetStore.get(ev.activityId)?.appId !== this.app.id) continue;
+      if (this.deliveredWidgetEvents.has(ev.eventId)) {
+        const acked = await customWidgetStore.acknowledgeEvents([ev.eventId]);
+        if (acked) this.pendingAckRetry.delete(ev.eventId);
+        else this.pendingAckRetry.set(ev.eventId, ev.activityId);
+        continue;
+      }
       const handled = await this.emitWidgetEventAndAwaitReceipt({
         eventId: ev.eventId,
         widgetId: ev.activityId,
@@ -186,7 +204,10 @@ export class AppBridge {
       });
       if (!handled) break;
       this.deliveredWidgetEvents.add(ev.eventId);
-      await customWidgetStore.acknowledgeEvents([ev.eventId]);
+      if (customWidgetStore.get(ev.activityId)?.appId !== this.app.id) continue;
+      const acked = await customWidgetStore.acknowledgeEvents([ev.eventId]);
+      if (acked) this.pendingAckRetry.delete(ev.eventId);
+      else this.pendingAckRetry.set(ev.eventId, ev.activityId);
     }
   }
 

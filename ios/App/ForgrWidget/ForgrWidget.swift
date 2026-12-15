@@ -69,20 +69,44 @@ private func loadEntry() -> ForgrEntry {
     return ForgrEntry(date: Date(), layout: layout, tools: tools)
 }
 
-private func tileColor(_ hex: String) -> Color {
-    let fallback = Color(red: 142.0 / 255, green: 142.0 / 255, blue: 147.0 / 255)
+private func parseCssHexColor(_ hex: String, fallback: Color) -> Color {
     var text = hex.trimmingCharacters(in: .whitespacesAndNewlines)
     if text.hasPrefix("#") { text.removeFirst() }
-    guard text.count == 6 || text.count == 8 else { return fallback }
+    guard (text.count == 3 || text.count == 6 || text.count == 8),
+          text.unicodeScalars.allSatisfy({
+              ($0.value >= 48 && $0.value <= 57)
+              || ($0.value >= 65 && $0.value <= 70)
+              || ($0.value >= 97 && $0.value <= 102)
+          })
+    else { return fallback }
     var value: UInt64 = 0
     let scanner = Scanner(string: text)
     guard scanner.scanHexInt64(&value), scanner.isAtEnd else { return fallback }
-    let rgb = text.count == 8 ? value & 0xFFFFFF : value
+    if text.count == 3 {
+        return Color(
+            red: Double(((value >> 8) & 0xF) * 17) / 255,
+            green: Double(((value >> 4) & 0xF) * 17) / 255,
+            blue: Double((value & 0xF) * 17) / 255
+        )
+    }
+    if text.count == 6 {
+        return Color(
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255
+        )
+    }
     return Color(
-        red: Double((rgb >> 16) & 0xFF) / 255,
-        green: Double((rgb >> 8) & 0xFF) / 255,
-        blue: Double(rgb & 0xFF) / 255
+        .sRGB,
+        red: Double((value >> 24) & 0xFF) / 255,
+        green: Double((value >> 16) & 0xFF) / 255,
+        blue: Double((value >> 8) & 0xFF) / 255,
+        opacity: Double(value & 0xFF) / 255
     )
+}
+
+private func tileColor(_ hex: String) -> Color {
+    parseCssHexColor(hex, fallback: Color(red: 142.0 / 255, green: 142.0 / 255, blue: 147.0 / 255))
 }
 
 struct ForgrTimeline: TimelineProvider {
@@ -404,6 +428,20 @@ private func svgRootAttribute(_ name: String, in svg: String) -> String? {
             if !foundEnd { return nil }
             continue
         }
+        if pos + 1 < count, scalars[pos] == "<", scalars[pos + 1] == "?" {
+            pos += 2
+            var foundEnd = false
+            while pos + 1 < count {
+                if scalars[pos] == "?", scalars[pos + 1] == ">" {
+                    pos += 2
+                    foundEnd = true
+                    break
+                }
+                pos += 1
+            }
+            if !foundEnd { return nil }
+            continue
+        }
         if pos + 3 < count,
            scalars[pos] == "<",
            (scalars[pos + 1] == "s" || scalars[pos + 1] == "S"),
@@ -479,12 +517,69 @@ private func svgRootAttribute(_ name: String, in svg: String) -> String? {
     return nil
 }
 
+private func decodeXmlEntities(_ raw: String) -> String {
+    let scalars = Array(raw.unicodeScalars)
+    let count = scalars.count
+    var out = String.UnicodeScalarView()
+    out.reserveCapacity(count)
+    var idx = 0
+    while idx < count {
+        if scalars[idx] == "&" {
+            var semi = idx + 1
+            let limit = min(count, idx + 16)
+            while semi < limit && scalars[semi] != ";" && scalars[semi] != "&" {
+                semi += 1
+            }
+            if semi < limit && scalars[semi] == ";", semi > idx + 1 {
+                let entity = String(String.UnicodeScalarView(scalars[(idx + 1)..<semi]))
+                var decoded: UnicodeScalar? = nil
+                switch entity {
+                case "amp": decoded = "&"
+                case "lt": decoded = "<"
+                case "gt": decoded = ">"
+                case "quot": decoded = "\""
+                case "apos": decoded = "'"
+                default:
+                    if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
+                        let digits = String(entity.dropFirst(2))
+                        if !digits.isEmpty,
+                           digits.unicodeScalars.allSatisfy({
+                               ($0.value >= 48 && $0.value <= 57)
+                               || ($0.value >= 65 && $0.value <= 70)
+                               || ($0.value >= 97 && $0.value <= 102)
+                           }),
+                           let cp = UInt32(digits, radix: 16), cp > 0, let scalar = UnicodeScalar(cp) {
+                            decoded = scalar
+                        }
+                    } else if entity.hasPrefix("#") {
+                        let digits = String(entity.dropFirst())
+                        if !digits.isEmpty,
+                           digits.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+                           let cp = UInt32(digits, radix: 10), cp > 0, let scalar = UnicodeScalar(cp) {
+                            decoded = scalar
+                        }
+                    }
+                }
+                if let scalar = decoded {
+                    out.append(scalar)
+                    idx = semi + 1
+                    continue
+                }
+            }
+        }
+        out.append(scalars[idx])
+        idx += 1
+    }
+    return String(out)
+}
+
 private func svgViewBox(for layout: CapgoResolvedTemplateLayout) -> CGRect {
     let fallback = CGRect(x: 0, y: 0, width: max(layout.width, 1), height: max(layout.height, 1))
-    guard let rawViewBox = svgRootAttribute("viewBox", in: layout.svg)?
-        .trimmingCharacters(in: .whitespacesAndNewlines),
-        !rawViewBox.isEmpty
-    else {
+    guard let rawAttr = svgRootAttribute("viewBox", in: layout.svg) else {
+        return fallback
+    }
+    let rawViewBox = decodeXmlEntities(rawAttr).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !rawViewBox.isEmpty else {
         return fallback
     }
     let tokens = rawViewBox
@@ -544,7 +639,7 @@ struct ForgrCustomWidgetView: View {
                     .widgetURL(URL(string: "mapp://widget"))
             }
         }
-        .containerBackground(tileColor(entry.backgroundHex), for: .widget)
+        .containerBackground(parseCssHexColor(entry.backgroundHex, fallback: Color(red: 28.0 / 255, green: 28.0 / 255, blue: 30.0 / 255)), for: .widget)
     }
 
     @ViewBuilder
