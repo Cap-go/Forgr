@@ -133,47 +133,76 @@ function readPendingActiveId(): string | null {
   return raw && SAFE_WIDGET_ID_RE.test(raw) ? raw : null;
 }
 
-function parsePendingNativeUpdateMap(raw: string | null): Map<string, boolean> {
-  const map = new Map<string, boolean>();
-  if (!raw) return map;
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [k, v] of Object.entries(parsed)) {
-        if (typeof v === 'boolean' && SAFE_WIDGET_ID_RE.test(k)) {
-          map.set(k, v);
-        }
-      }
-    }
-  } catch {
-    // Ignore corrupt cache.
-  }
-  return map;
+interface PendingNativeUpdateSnapshot {
+  v: number;
+  entries: Map<string, boolean>;
 }
 
-function readPendingNativeUpdates(): Map<string, boolean> {
-  return parsePendingNativeUpdateMap(readLocalPref(PENDING_NATIVE_UPDATES_KEY));
+interface PendingNativeDeleteSnapshot {
+  v: number;
+  ids: string[];
 }
 
-function parsePendingNativeDeleteList(raw: string | null): string[] {
-  if (!raw) return [];
+function parsePendingNativeUpdateSnapshot(raw: string | null): PendingNativeUpdateSnapshot | null {
+  if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const ids: string[] = [];
-    for (const item of parsed) {
-      if (typeof item === 'string' && SAFE_WIDGET_ID_RE.test(item)) {
-        ids.push(item);
+    if (!isPlainObject(parsed)) return null;
+    if (
+      typeof parsed.v === 'number'
+      && Number.isInteger(parsed.v)
+      && parsed.v >= 0
+      && isPlainObject(parsed.entries)
+    ) {
+      const entries = new Map<string, boolean>();
+      for (const [k, v] of Object.entries(parsed.entries)) {
+        if (typeof v === 'boolean' && SAFE_WIDGET_ID_RE.test(k)) {
+          entries.set(k, v);
+        }
+      }
+      return { v: parsed.v, entries };
+    }
+    const entries = new Map<string, boolean>();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'boolean' && SAFE_WIDGET_ID_RE.test(k)) {
+        entries.set(k, v);
       }
     }
-    return ids;
+    return { v: 0, entries };
   } catch {
-    return [];
+    return null;
   }
 }
 
-function readPendingNativeDeletes(): Set<string> {
-  return new Set(parsePendingNativeDeleteList(readLocalPref(PENDING_NATIVE_DELETES_KEY)));
+function parsePendingNativeDeleteSnapshot(raw: string | null): PendingNativeDeleteSnapshot | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const filterIds = (items: unknown[]): string[] => {
+      const ids: string[] = [];
+      for (const item of items) {
+        if (typeof item === 'string' && SAFE_WIDGET_ID_RE.test(item)) {
+          ids.push(item);
+        }
+      }
+      return ids;
+    };
+    if (Array.isArray(parsed)) {
+      return { v: 0, ids: filterIds(parsed) };
+    }
+    if (
+      isPlainObject(parsed)
+      && typeof parsed.v === 'number'
+      && Number.isInteger(parsed.v)
+      && parsed.v >= 0
+      && Array.isArray(parsed.ids)
+    ) {
+      return { v: parsed.v, ids: filterIds(parsed.ids) };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function isFilesystemUnavailableError(error: unknown): boolean {
@@ -218,8 +247,12 @@ export class CustomWidgetStore {
   private pendingActiveId: string | null = readPendingActiveId();
   private syncedActiveId: string | null = null;
   private pendingDemoteIds = new Set<string>();
-  private pendingNativeUpdates = readPendingNativeUpdates();
-  private pendingNativeDeletes = readPendingNativeDeletes();
+  private pendingNativeUpdates = new Map<string, boolean>();
+  private pendingUpdatesVersion = 0;
+  private localUpdatesSnapshotVersion = -1;
+  private pendingNativeDeletes = new Set<string>();
+  private pendingDeletesVersion = 0;
+  private localDeletesSnapshotVersion = -1;
   private diskStorageAvailable = false;
   private diskBackedIds = new Set<string>();
   private listeners = new Set<Listener>();
@@ -231,6 +264,19 @@ export class CustomWidgetStore {
   constructor(fs: WidgetFsAdapter = Filesystem, kit: WidgetKitAdapter = CapgoWidgetKit) {
     this.fs = fs;
     this.kit = kit;
+    this.initLocalJournals();
+  }
+
+  private initLocalJournals(): void {
+    const updSnap = parsePendingNativeUpdateSnapshot(readLocalPref(PENDING_NATIVE_UPDATES_KEY));
+    this.pendingNativeUpdates = updSnap ? updSnap.entries : new Map<string, boolean>();
+    this.pendingUpdatesVersion = updSnap ? updSnap.v : 0;
+    this.localUpdatesSnapshotVersion = updSnap ? updSnap.v : -1;
+
+    const delSnap = parsePendingNativeDeleteSnapshot(readLocalPref(PENDING_NATIVE_DELETES_KEY));
+    this.pendingNativeDeletes = new Set(delSnap ? delSnap.ids : []);
+    this.pendingDeletesVersion = delSnap ? delSnap.v : 0;
+    this.localDeletesSnapshotVersion = delSnap ? delSnap.v : -1;
   }
 
   private enqueueStoreOp<T>(task: () => Promise<T>): Promise<T> {
@@ -248,24 +294,43 @@ export class CustomWidgetStore {
     for (const fn of this.listeners) fn();
   }
 
-  private async persistPendingNativeUpdatesStrict(): Promise<void> {
-    const payload = JSON.stringify(Object.fromEntries(this.pendingNativeUpdates));
+  private serializePendingUpdatesPayload(version: number): string {
+    return JSON.stringify({ v: version, entries: Object.fromEntries(this.pendingNativeUpdates) });
+  }
+
+  private serializePendingDeletesPayload(version: number): string {
+    return JSON.stringify({ v: version, ids: [...this.pendingNativeDeletes] });
+  }
+
+  private async persistVersionedJournal(
+    storageKey: string,
+    filePath: string,
+    payload: string,
+    nextVersion: number,
+    options: {
+      strict: boolean;
+      errorMessage: string;
+      onLocalSaved: (version: number) => void;
+      onAnySaved: (version: number) => void;
+    },
+  ): Promise<void> {
     let saved = false;
     let lastError: unknown = null;
 
     if (typeof localStorage !== 'undefined') {
       try {
-        localStorage.setItem(PENDING_NATIVE_UPDATES_KEY, payload);
+        localStorage.setItem(storageKey, payload);
+        options.onLocalSaved(nextVersion);
         saved = true;
       } catch (error) {
         lastError = error;
       }
     }
 
-    if (!this.useFallbackStorage) {
+    if (!this.useFallbackStorage && (options.strict || this.diskStorageAvailable)) {
       try {
         await this.fs.writeFile({
-          path: PENDING_NATIVE_UPDATES_FILE,
+          path: filePath,
           data: payload,
           directory: Directory.Data,
           encoding: Encoding.UTF8,
@@ -278,23 +343,42 @@ export class CustomWidgetStore {
       }
     }
 
-    if (!saved) {
-      throw lastError ?? new Error('Could not persist pending native widget update.');
+    if (saved) {
+      options.onAnySaved(nextVersion);
+      return;
+    }
+
+    if (options.strict) {
+      throw lastError ?? new Error(options.errorMessage);
     }
   }
 
-  private async persistPendingNativeUpdatesBestEffort(): Promise<void> {
-    const payload = this.pendingNativeUpdates.size ? JSON.stringify(Object.fromEntries(this.pendingNativeUpdates)) : null;
-    writeLocalPref(PENDING_NATIVE_UPDATES_KEY, payload);
-    if (!this.useFallbackStorage && this.diskStorageAvailable) {
-      await this.fs.writeFile({
-        path: PENDING_NATIVE_UPDATES_FILE,
-        data: JSON.stringify(Object.fromEntries(this.pendingNativeUpdates)),
-        directory: Directory.Data,
-        encoding: Encoding.UTF8,
-        recursive: true,
-      }).catch(() => undefined);
-    }
+  private async persistPendingNativeUpdates(strict: boolean): Promise<void> {
+    const nextVersion = this.pendingUpdatesVersion + 1;
+    await this.persistVersionedJournal(
+      PENDING_NATIVE_UPDATES_KEY,
+      PENDING_NATIVE_UPDATES_FILE,
+      this.serializePendingUpdatesPayload(nextVersion),
+      nextVersion,
+      {
+        strict,
+        errorMessage: 'Could not persist pending native widget update.',
+        onLocalSaved: (version) => {
+          this.localUpdatesSnapshotVersion = version;
+        },
+        onAnySaved: (version) => {
+          this.pendingUpdatesVersion = version;
+        },
+      },
+    );
+  }
+
+  private persistPendingNativeUpdatesStrict(): Promise<void> {
+    return this.persistPendingNativeUpdates(true);
+  }
+
+  private persistPendingNativeUpdatesBestEffort(): Promise<void> {
+    return this.persistPendingNativeUpdates(false);
   }
 
   private async commitWidgetUpdateUnlocked(id: string, next: CustomWidgetMeta): Promise<CustomWidgetMeta> {
@@ -320,53 +404,32 @@ export class CustomWidgetStore {
     }
   }
 
-  private async persistPendingNativeDeletesStrict(): Promise<void> {
-    const payload = JSON.stringify([...this.pendingNativeDeletes]);
-    let saved = false;
-    let lastError: unknown = null;
-
-    if (typeof localStorage !== 'undefined') {
-      try {
-        localStorage.setItem(PENDING_NATIVE_DELETES_KEY, payload);
-        saved = true;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-
-    if (!this.useFallbackStorage) {
-      try {
-        await this.fs.writeFile({
-          path: PENDING_NATIVE_DELETES_FILE,
-          data: payload,
-          directory: Directory.Data,
-          encoding: Encoding.UTF8,
-          recursive: true,
-        });
-        this.diskStorageAvailable = true;
-        saved = true;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-
-    if (!saved) {
-      throw lastError ?? new Error('Could not persist pending native widget deletion.');
-    }
+  private async persistPendingNativeDeletes(strict: boolean): Promise<void> {
+    const nextVersion = this.pendingDeletesVersion + 1;
+    await this.persistVersionedJournal(
+      PENDING_NATIVE_DELETES_KEY,
+      PENDING_NATIVE_DELETES_FILE,
+      this.serializePendingDeletesPayload(nextVersion),
+      nextVersion,
+      {
+        strict,
+        errorMessage: 'Could not persist pending native widget deletion.',
+        onLocalSaved: (version) => {
+          this.localDeletesSnapshotVersion = version;
+        },
+        onAnySaved: (version) => {
+          this.pendingDeletesVersion = version;
+        },
+      },
+    );
   }
 
-  private async persistPendingNativeDeletesBestEffort(): Promise<void> {
-    const payload = this.pendingNativeDeletes.size ? JSON.stringify([...this.pendingNativeDeletes]) : null;
-    writeLocalPref(PENDING_NATIVE_DELETES_KEY, payload);
-    if (!this.useFallbackStorage && this.diskStorageAvailable) {
-      await this.fs.writeFile({
-        path: PENDING_NATIVE_DELETES_FILE,
-        data: JSON.stringify([...this.pendingNativeDeletes]),
-        directory: Directory.Data,
-        encoding: Encoding.UTF8,
-        recursive: true,
-      }).catch(() => undefined);
-    }
+  private persistPendingNativeDeletesStrict(): Promise<void> {
+    return this.persistPendingNativeDeletes(true);
+  }
+
+  private persistPendingNativeDeletesBestEffort(): Promise<void> {
+    return this.persistPendingNativeDeletes(false);
   }
 
   private saveFallbackMap(): void {
@@ -473,8 +536,26 @@ export class CustomWidgetStore {
             });
             const pendingText = typeof pendingFile.data === 'string' ? pendingFile.data : await pendingFile.data.text();
             this.diskStorageAvailable = true;
-            for (const id of parsePendingNativeDeleteList(pendingText)) {
-              this.pendingNativeDeletes.add(id);
+            const diskDeletes = parsePendingNativeDeleteSnapshot(pendingText);
+            if (diskDeletes) {
+              if (diskDeletes.v > this.localDeletesSnapshotVersion) {
+                this.pendingNativeDeletes = new Set(diskDeletes.ids);
+                this.pendingDeletesVersion = diskDeletes.v;
+                this.localDeletesSnapshotVersion = diskDeletes.v;
+                writeLocalPref(PENDING_NATIVE_DELETES_KEY, this.serializePendingDeletesPayload(diskDeletes.v));
+              } else if (diskDeletes.v === this.localDeletesSnapshotVersion) {
+                for (const id of diskDeletes.ids) {
+                  this.pendingNativeDeletes.add(id);
+                }
+              } else {
+                await this.fs.writeFile({
+                  path: PENDING_NATIVE_DELETES_FILE,
+                  data: this.serializePendingDeletesPayload(this.pendingDeletesVersion),
+                  directory: Directory.Data,
+                  encoding: Encoding.UTF8,
+                  recursive: true,
+                }).catch(() => undefined);
+              }
             }
           } catch (error) {
             if (!isNotFoundError(error) && isFilesystemUnavailableError(error) && !this.diskStorageAvailable && this.diskBackedIds.size === 0) {
@@ -492,8 +573,26 @@ export class CustomWidgetStore {
                 ? pendingUpdatesFile.data
                 : await pendingUpdatesFile.data.text();
               this.diskStorageAvailable = true;
-              for (const [id, includeState] of parsePendingNativeUpdateMap(updatesText)) {
-                this.pendingNativeUpdates.set(id, Boolean(this.pendingNativeUpdates.get(id)) || includeState);
+              const diskUpdates = parsePendingNativeUpdateSnapshot(updatesText);
+              if (diskUpdates) {
+                if (diskUpdates.v > this.localUpdatesSnapshotVersion) {
+                  this.pendingNativeUpdates = new Map(diskUpdates.entries);
+                  this.pendingUpdatesVersion = diskUpdates.v;
+                  this.localUpdatesSnapshotVersion = diskUpdates.v;
+                  writeLocalPref(PENDING_NATIVE_UPDATES_KEY, this.serializePendingUpdatesPayload(diskUpdates.v));
+                } else if (diskUpdates.v === this.localUpdatesSnapshotVersion) {
+                  for (const [id, includeState] of diskUpdates.entries) {
+                    this.pendingNativeUpdates.set(id, Boolean(this.pendingNativeUpdates.get(id)) || includeState);
+                  }
+                } else {
+                  await this.fs.writeFile({
+                    path: PENDING_NATIVE_UPDATES_FILE,
+                    data: this.serializePendingUpdatesPayload(this.pendingUpdatesVersion),
+                    directory: Directory.Data,
+                    encoding: Encoding.UTF8,
+                    recursive: true,
+                  }).catch(() => undefined);
+                }
               }
             } catch (error) {
               if (!isNotFoundError(error) && isFilesystemUnavailableError(error) && !this.diskStorageAvailable && this.diskBackedIds.size === 0) {
@@ -1336,44 +1435,25 @@ export class CustomWidgetStore {
     }
   }
 
-  private async rollbackNativeDeleteUnlocked(
-    safeId: string,
-    existing: CustomWidgetMeta,
-    hasPendingState: boolean,
-    preDeleteNative: SvgTemplateActivityRecord | null,
-  ): Promise<void> {
-    const staged = cloneJson(existing);
-    if (!hasPendingState) {
-      const postDeleteNative = (
-        await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))
-      ).activity;
-      const authoritativePre = preDeleteNative && preDeleteNative.status === 'active' ? preDeleteNative : null;
-      if (authoritativePre && (authoritativePre.revision > staged.revision || authoritativePre.updatedAt > staged.updatedAt)) {
-        staged.state = cloneJson(authoritativePre.state);
-        staged.timers = cloneJson(authoritativePre.timers);
-        staged.revision = Math.max(staged.revision, authoritativePre.revision);
-        staged.updatedAt = Math.max(staged.updatedAt, authoritativePre.updatedAt);
+  private async checkPersistedWidgetStatus(safeId: string): Promise<'present' | 'missing' | 'unknown'> {
+    if (this.useFallbackStorage) {
+      if (this.loadFallbackMap().some((w) => w.id === safeId)) {
+        return 'present';
       }
-      if (postDeleteNative && postDeleteNative.revision > (authoritativePre?.revision ?? staged.revision) + 1) {
-        staged.state = cloneJson(postDeleteNative.state);
+      if (!this.diskBackedIds.has(safeId)) {
+        return 'missing';
       }
     }
-    const restored = await this.pushToNative(staged, {
-      includeState: true,
-      isDefault: this.activeId === safeId,
-    });
-    if (restored) {
-      if (this.pendingNativeUpdates.delete(safeId)) {
-        await this.persistPendingNativeUpdatesBestEffort();
-      }
-      staged.timers = cloneJson(restored.timers);
-      staged.revision = restored.revision;
-      staged.updatedAt = restored.updatedAt;
-      await this.commitWidgetUpdateUnlocked(safeId, staged).catch(() => undefined);
-    } else {
-      this.pendingNativeUpdates.set(safeId, true);
-      await this.persistPendingNativeUpdatesStrict().catch(() => undefined);
-      await this.commitWidgetUpdateUnlocked(safeId, staged).catch(() => undefined);
+    try {
+      const file = await this.fs.readFile({
+        path: widgetPath(safeId),
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+      });
+      const text = typeof file.data === 'string' ? file.data : await file.data.text();
+      return text ? 'present' : 'unknown';
+    } catch (error) {
+      return isNotFoundError(error) ? 'missing' : 'unknown';
     }
   }
 
@@ -1390,69 +1470,52 @@ export class CustomWidgetStore {
       throw new Error(`Widget "${safeId}" does not belong to this tool.`);
     }
 
-    let journaled = false;
-    let journalError: unknown = null;
+    // Strict WAL ordering: require a durable delete journal before touching local storage or
+    // ending the native activity so failed writes never reset running native Focus Timers.
     this.pendingNativeDeletes.add(safeId);
     try {
       await this.persistPendingNativeDeletesStrict();
-      journaled = true;
     } catch (error) {
       this.pendingNativeDeletes.delete(safeId);
-      journalError = error;
+      throw error;
     }
 
     const prevWidgets = [...this.widgets];
-    let nativeCleaned = false;
-    if (journaled) {
-      // WAL path: journal pending native delete first, remove local files, then end native.
-      // A failed local delete never ends running native Focus Timers or native state.
-      try {
-        if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
-          await this.deleteWidgetDir(safeId);
-        }
-        this.widgets = this.widgets.filter((w) => w.id !== safeId);
-        if (this.useFallbackStorage) {
-          this.saveFallbackMap();
-        }
-      } catch (localError) {
+    let hasPartialDeleteError = false;
+    let partialDeleteError: unknown;
+    try {
+      if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
+        await this.deleteWidgetDir(safeId);
+      }
+      this.widgets = this.widgets.filter((w) => w.id !== safeId);
+      if (this.useFallbackStorage) {
+        this.saveFallbackMap();
+      }
+    } catch (localError) {
+      const localStatus = await this.checkPersistedWidgetStatus(safeId);
+      if (localStatus === 'present') {
         this.widgets = prevWidgets;
         if (this.pendingNativeDeletes.delete(safeId)) {
           await this.persistPendingNativeDeletesBestEffort();
         }
         throw localError;
       }
-
-      nativeCleaned = await this.tryEndNativeActivityUnlocked(safeId);
-      if (nativeCleaned) {
-        if (this.pendingNativeDeletes.delete(safeId)) {
-          await this.persistPendingNativeDeletesBestEffort();
-        }
-        await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
-      }
-    } else {
-      // Unjournaled fallback (e.g., ENOSPC + storage quota full): require native cleanup first
-      // so we never orphan an active native widget if local deletion later fails.
-      const hasPendingState = this.pendingNativeUpdates.get(safeId) === true;
-      const preDeleteNative = !hasPendingState
-        ? (await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }))).activity
-        : null;
-      nativeCleaned = await this.tryEndNativeActivityUnlocked(safeId);
-      if (!nativeCleaned) {
-        throw journalError ?? new Error('Could not persist pending native widget deletion.');
-      }
-
-      try {
-        if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
-          await this.deleteWidgetDir(safeId);
-        }
-        this.widgets = this.widgets.filter((w) => w.id !== safeId);
-        if (this.useFallbackStorage) {
-          this.saveFallbackMap();
-        }
-      } catch (localError) {
+      if (localStatus === 'unknown') {
         this.widgets = prevWidgets;
-        await this.rollbackNativeDeleteUnlocked(safeId, existing, hasPendingState, preDeleteNative);
         throw localError;
+      }
+      // Partial rmdir removed widget.json before failing on the folder: keep memory aligned
+      // with disk and finish native + active-widget cleanup before propagating the error.
+      this.widgets = this.widgets.filter((w) => w.id !== safeId);
+      this.diskBackedIds.delete(safeId);
+      hasPartialDeleteError = true;
+      partialDeleteError = localError;
+    }
+
+    const nativeCleaned = await this.tryEndNativeActivityUnlocked(safeId);
+    if (nativeCleaned) {
+      if (this.pendingNativeDeletes.delete(safeId)) {
+        await this.persistPendingNativeDeletesBestEffort();
       }
       await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
     }
@@ -1478,6 +1541,9 @@ export class CustomWidgetStore {
       }
     }
     this.emit();
+    if (hasPartialDeleteError) {
+      throw partialDeleteError;
+    }
   }
 
   async unlinkApp(appId: string): Promise<void> {
@@ -1580,8 +1646,7 @@ export class CustomWidgetStore {
     this.pendingActiveId = readPendingActiveId();
     this.syncedActiveId = null;
     this.pendingDemoteIds.clear();
-    this.pendingNativeUpdates = readPendingNativeUpdates();
-    this.pendingNativeDeletes = readPendingNativeDeletes();
+    this.initLocalJournals();
     this.diskStorageAvailable = false;
     this.diskBackedIds.clear();
     this.mutationQueue = Promise.resolve();

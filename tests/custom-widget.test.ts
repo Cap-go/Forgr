@@ -2223,108 +2223,65 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     expect(delayedUpsertStore.require('atomic-upsert-w').name).toBe('Updated Name');
     expect(delayedUpsertStore.require('atomic-upsert-w').backgroundColor).toBe('#222222');
 
-    // 3) Unjournaled fallback delete rollback preserves late Home Screen action & failed-restore disk state
+    // 3) Strict WAL delete aborts cleanly when all delete-journal stores fail, preserving running Focus Timers
     localStorage.clear();
-    const lateMem = createMemoryFs();
-    let injectLateTap = true;
-    let failLateRmdir = false;
-    let failLateRestore = false;
-    let failLateJournalWrite = false;
-    const lateFs = {
-      ...lateMem.fs,
+    const walAbortMem = createMemoryFs();
+    let walAbortEndCalls = 0;
+    let walAbortRmdirCalls = 0;
+    let failWalAbortJournal = false;
+    const walAbortFs = {
+      ...walAbortMem.fs,
       writeFile: async (opts: { path: string; data: string | Blob }) => {
-        if (failLateJournalWrite && opts.path === 'mapp/widgets-pending-deletes.json') {
+        if (failWalAbortJournal && opts.path === 'mapp/widgets-pending-deletes.json') {
           throw new Error('Quota full');
         }
-        return lateMem.fs.writeFile(opts);
+        return walAbortMem.fs.writeFile(opts);
       },
       rmdir: async (opts: { path: string }) => {
-        if (failLateRmdir) throw new Error('Permission denied');
-        return lateMem.fs.rmdir(opts);
+        walAbortRmdirCalls += 1;
+        if (failWalAbortJournal) throw new Error('Permission denied');
+        return walAbortMem.fs.rmdir(opts);
       },
     };
-    const lateKit: WidgetKitAdapter = {
+    const walAbortKit: WidgetKitAdapter = {
       ...createSpyKit().kit,
       endTemplateActivity: async (opts) => {
-        if (injectLateTap && opts.activityId === 'late-tap-w') {
-          injectLateTap = false;
-          await CapgoWidgetKit.performTemplateAction({
-            activityId: opts.activityId,
-            actionId: 'add-cup',
-            sourceId: 'add-cup',
-          });
-        }
+        walAbortEndCalls += 1;
         return CapgoWidgetKit.endTemplateActivity(opts);
       },
-      startTemplateWidget: async (opts) => {
-        if (failLateRestore) throw new Error('restore failed');
-        return CapgoWidgetKit.startTemplateWidget(opts);
-      },
     };
-    const lateStore = new CustomWidgetStore(lateFs, lateKit);
-    await lateStore.create({
-      id: 'late-tap-w',
-      name: 'Late Tap',
+    const walAbortStore = new CustomWidgetStore(walAbortFs, walAbortKit);
+    const focusTimerTemplate = STARTER_WIDGETS.find((w) => w.key === 'focus-timer')!;
+    await walAbortStore.create({
+      id: 'wal-abort-timer-w',
+      name: 'WAL Abort Timer',
       size: 'small',
-      definition: STARTER_WIDGETS[0].definition,
-      state: { cups: 2, goal: 8 },
+      definition: focusTimerTemplate.definition,
+      state: focusTimerTemplate.state,
     });
-    failLateRmdir = true;
-    failLateJournalWrite = true;
+    await walAbortStore.performAction('wal-abort-timer-w', 'toggle-timer', 'toggle');
+    const timerBeforeAbort = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'wal-abort-timer-w' })).activity?.timers.focus;
+    expect(timerBeforeAbort?.status).toBe('running');
+    expect(typeof timerBeforeAbort?.startedAt).toBe('number');
+
+    failWalAbortJournal = true;
     const origSetItem1 = localStorage.setItem.bind(localStorage);
     const lsBlockDel = spyOn(localStorage, 'setItem').mockImplementation((key: string, val: string) => {
       if (key === 'forgr_pending_widget_deletes_v1') throw new Error('QuotaExceededError');
       origSetItem1(key, val);
     });
     try {
-      await expect(lateStore.delete('late-tap-w')).rejects.toThrow('Permission denied');
-      expect(lateStore.require('late-tap-w').state.cups).toBe(3);
-      expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'late-tap-w' })).activity?.state.cups).toBe(3);
+      await expect(walAbortStore.delete('wal-abort-timer-w')).rejects.toThrow('Quota full');
+      expect(walAbortEndCalls).toBe(0);
+      expect(walAbortRmdirCalls).toBe(0);
+      expect(walAbortStore.require('wal-abort-timer-w').name).toBe('WAL Abort Timer');
+      const timerAfterAbort = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'wal-abort-timer-w' })).activity?.timers.focus;
+      expect(timerAfterAbort?.status).toBe('running');
+      expect(timerAfterAbort?.startedAt).toBe(timerBeforeAbort?.startedAt);
     } finally {
       lsBlockDel.mockRestore();
-      failLateRmdir = false;
-      failLateJournalWrite = false;
+      failWalAbortJournal = false;
     }
-
-    // 4) Unjournaled failed native restore during delete rollback persists newer state to disk and recovers on syncAll()
-    await lateStore.create({
-      id: 'fail-restore-w',
-      name: 'Fail Restore',
-      size: 'small',
-      definition: STARTER_WIDGETS[0].definition,
-      state: { cups: 2, goal: 8 },
-      activate: false,
-    });
-    await CapgoWidgetKit.performTemplateAction({
-      activityId: 'fail-restore-w',
-      actionId: 'add-cup',
-      sourceId: 'add-cup',
-    });
-    failLateRmdir = true;
-    failLateRestore = true;
-    failLateJournalWrite = true;
-    const origSetItem2 = localStorage.setItem.bind(localStorage);
-    const lsBlockDel2 = spyOn(localStorage, 'setItem').mockImplementation((key: string, val: string) => {
-      if (key === 'forgr_pending_widget_deletes_v1') throw new Error('QuotaExceededError');
-      origSetItem2(key, val);
-    });
-    try {
-      await expect(lateStore.delete('fail-restore-w')).rejects.toThrow('Permission denied');
-      const diskSaved = JSON.parse(lateMem.files.get('mapp/widgets/fail-restore-w/widget.json')!) as { state: { cups: number } };
-      expect(diskSaved.state.cups).toBe(3);
-    } finally {
-      lsBlockDel2.mockRestore();
-      failLateRmdir = false;
-      failLateRestore = false;
-      failLateJournalWrite = false;
-    }
-
-    const restartedLateStore = new CustomWidgetStore(lateFs, lateKit);
-    await restartedLateStore.syncAll();
-    expect(restartedLateStore.require('fail-restore-w').state.cups).toBe(3);
-    const nativeRecovered = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'fail-restore-w' })).activity;
-    expect(nativeRecovered?.status).toBe('active');
-    expect(nativeRecovered?.state.cups).toBe(3);
   });
 
   test('resolves all CodeRabbit ec0c363 review findings and Codex active-reselection edge case', async () => {
@@ -2721,6 +2678,256 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       minY: 20,
       width: 170,
       height: 170,
+    });
+  });
+
+  test('distinguishes versioned pending journal replicas, handles partial rmdir cleanly, and aligns XML entity rules', async () => {
+    // 1) Codex P2 & Claude #2: stale disk pending-updates replica never resurrects after localStorage clears
+    localStorage.clear();
+    const verMem1 = createMemoryFs();
+    let failVer1Start = true;
+    let failVer1PendUpdDisk = false;
+    const verFs1 = {
+      ...verMem1.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failVer1PendUpdDisk && opts.path === 'mapp/widgets-pending-updates.json') {
+          throw new Error('disk journal busy');
+        }
+        return verMem1.fs.writeFile(opts);
+      },
+    };
+    const verKit1: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      startTemplateWidget: async (opts) => {
+        if (failVer1Start) throw new Error('native offline');
+        return CapgoWidgetKit.startTemplateWidget(opts);
+      },
+    };
+    const verStore1 = new CustomWidgetStore(verFs1, verKit1);
+    await verStore1.create({
+      id: 'ver-upd-disk-stale',
+      name: 'Versioned Disk Stale',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+    expect(verMem1.files.get('mapp/widgets-pending-updates.json')).toContain('"v":1');
+    expect(localStorage.getItem('forgr_pending_widget_updates_v1')).toContain('"v":1');
+
+    failVer1Start = false;
+    failVer1PendUpdDisk = true;
+    await verStore1.syncAll();
+    expect(verMem1.files.get('mapp/widgets-pending-updates.json')).toContain('"v":1');
+    expect(localStorage.getItem('forgr_pending_widget_updates_v1')).toBe('{"v":2,"entries":{}}');
+
+    failVer1PendUpdDisk = false;
+    await CapgoWidgetKit.performTemplateAction({
+      activityId: 'ver-upd-disk-stale',
+      actionId: 'add-cup',
+      sourceId: 'add-cup',
+    });
+
+    const restartedVer1 = new CustomWidgetStore(verFs1, verKit1);
+    await restartedVer1.syncAll();
+    expect(restartedVer1.require('ver-upd-disk-stale').state.cups).toBe(3);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'ver-upd-disk-stale' })).activity?.state.cups).toBe(3);
+    expect(verMem1.files.get('mapp/widgets-pending-updates.json')).toBe('{"v":2,"entries":{}}');
+
+    // 2) Symmetric case: localStorage fails on clear while disk write succeeds
+    localStorage.clear();
+    const verMem2 = createMemoryFs();
+    let failVer2Start = true;
+    const verKit2: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      startTemplateWidget: async (opts) => {
+        if (failVer2Start) throw new Error('native offline');
+        return CapgoWidgetKit.startTemplateWidget(opts);
+      },
+    };
+    const verStore2 = new CustomWidgetStore(verMem2.fs, verKit2);
+    await verStore2.create({
+      id: 'ver-upd-ls-stale',
+      name: 'Versioned LS Stale',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+
+    failVer2Start = false;
+    const origSetItemSym = localStorage.setItem.bind(localStorage);
+    const lsBlockSym = spyOn(localStorage, 'setItem').mockImplementation((key: string, val: string) => {
+      if (key === 'forgr_pending_widget_updates_v1') throw new Error('QuotaExceededError');
+      origSetItemSym(key, val);
+    });
+    try {
+      await verStore2.syncAll();
+    } finally {
+      lsBlockSym.mockRestore();
+    }
+    expect(localStorage.getItem('forgr_pending_widget_updates_v1')).toContain('"v":1');
+    expect(verMem2.files.get('mapp/widgets-pending-updates.json')).toBe('{"v":2,"entries":{}}');
+
+    await CapgoWidgetKit.performTemplateAction({
+      activityId: 'ver-upd-ls-stale',
+      actionId: 'add-cup',
+      sourceId: 'add-cup',
+    });
+
+    const restartedVer2 = new CustomWidgetStore(verMem2.fs, verKit2);
+    await restartedVer2.syncAll();
+    expect(restartedVer2.require('ver-upd-ls-stale').state.cups).toBe(3);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'ver-upd-ls-stale' })).activity?.state.cups).toBe(3);
+
+    // 3) Legacy unversioned disk journal loads cleanly without localStorage, while cleared v=1 localStorage beats legacy disk
+    localStorage.clear();
+    const legMem = createMemoryFs();
+    const legStore = new CustomWidgetStore(legMem.fs, CapgoWidgetKit);
+    await legStore.create({
+      id: 'legacy-upd-w',
+      name: 'Legacy Before',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 7, goal: 8 },
+    });
+    await legStore.update('legacy-upd-w', { name: 'Legacy Edited', state: { cups: 7, goal: 8 } });
+    // Simulate a legacy unversioned pending-updates file while native lags behind
+    await CapgoWidgetKit.updateTemplateActivity({
+      activityId: 'legacy-upd-w',
+      state: { cups: 1, goal: 8 },
+    });
+    localStorage.clear();
+    legMem.files.set('mapp/widgets-pending-updates.json', '{"legacy-upd-w":true}');
+    const legRestarted = new CustomWidgetStore(legMem.fs, CapgoWidgetKit);
+    await legRestarted.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'legacy-upd-w' })).activity?.state.cups).toBe(7);
+
+    // Now native increments to 8; cleared v=1 localStorage beats stale unversioned legacy disk replica
+    await CapgoWidgetKit.performTemplateAction({
+      activityId: 'legacy-upd-w',
+      actionId: 'add-cup',
+      sourceId: 'add-cup',
+    });
+    legMem.files.set('mapp/widgets-pending-updates.json', '{"legacy-upd-w":true}');
+    const legRestarted2 = new CustomWidgetStore(legMem.fs, CapgoWidgetKit);
+    await legRestarted2.syncAll();
+    expect(legRestarted2.require('legacy-upd-w').state.cups).toBe(8);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'legacy-upd-w' })).activity?.state.cups).toBe(8);
+
+    // 4) Stale disk pending-deletes replica is ignored & healed when localStorage holds newer empty snapshot
+    localStorage.clear();
+    const delVerMem = createMemoryFs();
+    let failDelVerEnd = true;
+    let failDelVerDiskWrite = false;
+    const delVerFs = {
+      ...delVerMem.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failDelVerDiskWrite && opts.path === 'mapp/widgets-pending-deletes.json') {
+          throw new Error('disk journal busy');
+        }
+        return delVerMem.fs.writeFile(opts);
+      },
+    };
+    const delVerKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      endTemplateActivity: async (opts) => {
+        if (failDelVerEnd) throw new Error('native offline');
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
+    };
+    const delVerStore = new CustomWidgetStore(delVerFs, delVerKit);
+    await delVerStore.create({
+      id: 'del-ver-w',
+      name: 'Del Ver',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    await delVerStore.delete('del-ver-w');
+    expect(delVerMem.files.get('mapp/widgets-pending-deletes.json')).toContain('"v":1');
+
+    failDelVerEnd = false;
+    failDelVerDiskWrite = true;
+    await delVerStore.syncAll();
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toBe('{"v":2,"ids":[]}');
+    expect(delVerMem.files.get('mapp/widgets-pending-deletes.json')).toContain('"v":1');
+
+    failDelVerDiskWrite = false;
+    const delVerRestarted = new CustomWidgetStore(delVerFs, delVerKit);
+    await delVerRestarted.syncAll();
+    expect(delVerMem.files.get('mapp/widgets-pending-deletes.json')).toBe('{"v":2,"ids":[]}');
+
+    // 5) Claude #1: Partial rmdir removes widget.json before failing with EBUSY -> keeps journal & cleans native
+    localStorage.clear();
+    const partMem = createMemoryFs();
+    let triggerPartialRmdir = false;
+    let failPartNativeEnd = false;
+    const partFs = {
+      ...partMem.fs,
+      rmdir: async (opts: { path: string }) => {
+        if (triggerPartialRmdir) {
+          partMem.files.delete(`${opts.path}/widget.json`);
+          throw new Error('EBUSY: resource busy');
+        }
+        return partMem.fs.rmdir(opts);
+      },
+    };
+    const partKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      endTemplateActivity: async (opts) => {
+        if (failPartNativeEnd) throw new Error('native offline');
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
+    };
+    const partStore = new CustomWidgetStore(partFs, partKit);
+    await partStore.create({
+      id: 'partial-offline-w',
+      name: 'Partial Offline',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+    });
+    await partStore.create({
+      id: 'partial-online-w',
+      name: 'Partial Online',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+
+    // Sub-case A: native offline when partial rmdir fails -> journal stays intact across restart and syncAll() cleans native
+    triggerPartialRmdir = true;
+    failPartNativeEnd = true;
+    await expect(partStore.delete('partial-offline-w')).rejects.toThrow('EBUSY');
+    expect(partStore.get('partial-offline-w')).toBeUndefined();
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('partial-offline-w');
+    await partStore.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'partial-offline-w' })).activity?.status).toBe('active');
+
+    failPartNativeEnd = false;
+    triggerPartialRmdir = false;
+    const partRestarted = new CustomWidgetStore(partFs, partKit);
+    await partRestarted.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'partial-offline-w' })).activity?.status).toBe('ended');
+
+    // Sub-case B: native online when partial rmdir fails -> widget removed from store and native ended immediately
+    triggerPartialRmdir = true;
+    await expect(partRestarted.delete('partial-online-w')).rejects.toThrow('EBUSY');
+    triggerPartialRmdir = false;
+    expect(partRestarted.get('partial-online-w')).toBeUndefined();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'partial-online-w' })).activity?.status).toBe('ended');
+
+    // 6) Claude #3: XML entity decoder handles long zero-padded hex refs and rejects uppercase #X
+    expect(parseSvgViewBox('<svg viewBox="&#x00000000000000000031;0 0 170 170"/>', 100, 100)).toEqual({
+      minX: 10,
+      minY: 0,
+      width: 170,
+      height: 170,
+    });
+    expect(parseSvgViewBox('<svg viewBox="&#X31;0 0 170 170"/>', 120, 80)).toEqual({
+      minX: 0,
+      minY: 0,
+      width: 120,
+      height: 80,
     });
   });
 });

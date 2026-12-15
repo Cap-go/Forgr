@@ -526,11 +526,10 @@ private func decodeXmlEntities(_ raw: String) -> String {
     while idx < count {
         if scalars[idx] == "&" {
             var semi = idx + 1
-            let limit = min(count, idx + 16)
-            while semi < limit && scalars[semi] != ";" && scalars[semi] != "&" {
+            while semi < count && scalars[semi] != ";" && scalars[semi] != "&" {
                 semi += 1
             }
-            if semi < limit && scalars[semi] == ";", semi > idx + 1 {
+            if semi < count && scalars[semi] == ";", semi > idx + 1 {
                 let entity = String(String.UnicodeScalarView(scalars[(idx + 1)..<semi]))
                 var decoded: UnicodeScalar? = nil
                 switch entity {
@@ -540,7 +539,7 @@ private func decodeXmlEntities(_ raw: String) -> String {
                 case "quot": decoded = "\""
                 case "apos": decoded = "'"
                 default:
-                    if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
+                    if entity.hasPrefix("#x") {
                         let digits = String(entity.dropFirst(2))
                         if !digits.isEmpty,
                            digits.unicodeScalars.allSatisfy({
