@@ -1261,4 +1261,105 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       postWriteWarnSpy.mockRestore();
     }
   });
+
+  test('tracks failed native demotions across retry and restart, and serializes reconcileFromNative behind mutations', async () => {
+    const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 12));
+    const memFs = createMemoryFs();
+    let failNativeDemoteForA = false;
+    let updateCalls = 0;
+    const callLog: string[] = [];
+
+    const kit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      listTemplateActivities: async () => {
+        callLog.push('listActivities');
+        return CapgoWidgetKit.listTemplateActivities();
+      },
+      getTemplateActivity: async (opts) => {
+        await delay();
+        return CapgoWidgetKit.getTemplateActivity(opts);
+      },
+      updateTemplateActivity: async (opts) => {
+        callLog.push(`update-start:${opts.activityId}`);
+        updateCalls += 1;
+        await delay();
+        if (failNativeDemoteForA && opts.activityId === 'a') {
+          callLog.push(`update-fail:${opts.activityId}`);
+          throw new Error('native demote failed');
+        }
+        const res = await CapgoWidgetKit.updateTemplateActivity(opts);
+        callLog.push(`update-end:${opts.activityId}`);
+        return res;
+      },
+    };
+
+    const store = new CustomWidgetStore(memFs.fs, kit);
+    await store.create({
+      id: 'a',
+      name: 'Widget A',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: true,
+    });
+    await store.create({
+      id: 'b',
+      name: 'Widget B',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: false,
+    });
+
+    // 1) Failed native demotion on 'a' warns, keeps 'b' active, and repairs on retry.
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      failNativeDemoteForA = true;
+      const switched = await store.setActive('b');
+      expect(switched.id).toBe('b');
+      expect(store.getActiveId()).toBe('b');
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('Native sync default flag (false) failed for widget "a"');
+      expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'a' })).activity?.definition.metadata?.isDefault).toBe(true);
+      expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'b' })).activity?.definition.metadata?.isDefault).toBe(true);
+
+      failNativeDemoteForA = false;
+      await store.setActive('b');
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'a' })).activity?.definition.metadata?.isDefault).toBe(false);
+      expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'b' })).activity?.definition.metadata?.isDefault).toBe(true);
+    } finally {
+      failNativeDemoteForA = false;
+      warnSpy.mockRestore();
+    }
+
+    // 2) Simulated restart when both 'a' and 'b' are marked isDefault natively while 'b' is active:
+    //    syncAll skips updateTemplateActivity at startup, then setActive('b') repairs 'a'.
+    const rawStore = JSON.parse(localStorage.getItem('capgo-widget-kit-preview-store-v2')!) as {
+      activities: Record<string, { definition: { metadata?: Record<string, unknown> } }>;
+    };
+    rawStore.activities.a.definition.metadata = { ...rawStore.activities.a.definition.metadata, isDefault: true };
+    localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(rawStore));
+
+    updateCalls = 0;
+    const restartedStore = new CustomWidgetStore(memFs.fs, kit);
+    await restartedStore.syncAll();
+    expect(updateCalls).toBe(0);
+
+    await restartedStore.setActive('b');
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'a' })).activity?.definition.metadata?.isDefault).toBe(false);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'b' })).activity?.definition.metadata?.isDefault).toBe(true);
+
+    // 3) Public reconcileFromNative serializes behind an in-flight setState mutation.
+    callLog.length = 0;
+    await Promise.all([
+      restartedStore.setState('b', { goal: 12 }, true),
+      restartedStore.reconcileFromNative(),
+    ]);
+    const updateEndIdx = callLog.indexOf('update-end:b');
+    const reconcileListIdx = callLog.indexOf('listActivities');
+    expect(updateEndIdx).toBeGreaterThanOrEqual(0);
+    expect(reconcileListIdx).toBeGreaterThan(updateEndIdx);
+    expect(restartedStore.require('b').state).toEqual({ cups: 1, goal: 12 });
+  });
 });

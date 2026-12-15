@@ -163,6 +163,7 @@ export class CustomWidgetStore {
   private loading: Promise<CustomWidgetMeta[]> | null = null;
   private activeId: string | null = readLocalPref(ACTIVE_KEY);
   private syncedActiveId: string | null = null;
+  private pendingDemoteIds = new Set<string>();
   private listeners = new Set<Listener>();
   private useFallbackStorage = false;
   private mutationQueue: Promise<unknown> = Promise.resolve();
@@ -383,8 +384,9 @@ export class CustomWidgetStore {
 
   private async syncAllUnlocked(): Promise<void> {
     await this.load();
-    await this.reconcileFromNative();
+    await this.reconcileFromNativeUnlocked();
     const activeId = this.getActiveId();
+    let activeWidgetHasDefault = false;
     for (const widget of this.list()) {
       const native = await this.pushToNative(widget, {
         includeState: false,
@@ -400,10 +402,14 @@ export class CustomWidgetStore {
           await this.writeWidgetFile(widget);
         }
         if (widget.id === activeId && native.definition.metadata?.isDefault === true) {
-          this.syncedActiveId = activeId;
+          activeWidgetHasDefault = true;
+          this.pendingDemoteIds.delete(widget.id);
+        } else if (widget.id !== activeId && native.definition.metadata?.isDefault === true) {
+          this.pendingDemoteIds.add(widget.id);
         }
       }
     }
+    this.syncedActiveId = activeId && activeWidgetHasDefault && this.pendingDemoteIds.size === 0 ? activeId : null;
   }
 
   /**
@@ -412,21 +418,49 @@ export class CustomWidgetStore {
    */
   private async syncDefaultFlagUnlocked(id: string, isDefault: boolean): Promise<void> {
     const safeId = assertSafeWidgetId(id);
+    let nativeUpdated = false;
     try {
       const widget = this.get(safeId);
-      if (!widget || (this.activeId === safeId) !== isDefault) return;
+      if (!widget || (this.activeId === safeId) !== isDefault) {
+        if (!isDefault) this.pendingDemoteIds.delete(safeId);
+        return;
+      }
       const native = await this.pushToNative(widget, { includeState: false, isDefault });
-      if (!native) return;
+      if (!native) {
+        console.warn(`[CustomWidgetStore] Native sync default flag (${isDefault}) failed for widget "${safeId}".`);
+        if (!isDefault) {
+          this.pendingDemoteIds.add(safeId);
+        }
+        this.syncedActiveId = null;
+        return;
+      }
+      nativeUpdated = true;
+      if (!isDefault) {
+        this.pendingDemoteIds.delete(safeId);
+      }
       widget.state = cloneJson(native.state);
       widget.timers = cloneJson(native.timers);
       widget.revision = native.revision;
       widget.updatedAt = native.updatedAt;
       await this.writeWidgetFile(widget);
-      if (isDefault && this.activeId === safeId) {
+      if (isDefault && this.activeId === safeId && this.pendingDemoteIds.size === 0) {
         this.syncedActiveId = safeId;
       }
     } catch (error) {
       console.warn(`[CustomWidgetStore] Failed to sync default flag (${isDefault}) for widget "${safeId}":`, error);
+      if (!nativeUpdated && !isDefault) {
+        this.pendingDemoteIds.add(safeId);
+        this.syncedActiveId = null;
+      }
+    }
+  }
+
+  private async flushPendingDemotesUnlocked(activeId: string | null): Promise<void> {
+    if (activeId) {
+      this.pendingDemoteIds.delete(activeId);
+    }
+    for (const staleId of [...this.pendingDemoteIds]) {
+      await this.syncDefaultFlagUnlocked(staleId, false);
     }
   }
 
@@ -439,7 +473,7 @@ export class CustomWidgetStore {
     await this.load();
     const target = this.require(safeId);
     const previousId = this.getActiveId();
-    if (previousId === target.id && this.syncedActiveId === target.id) {
+    if (previousId === target.id && this.syncedActiveId === target.id && this.pendingDemoteIds.size === 0) {
       return target;
     }
 
@@ -449,7 +483,6 @@ export class CustomWidgetStore {
     }
 
     this.activeId = target.id;
-    this.syncedActiveId = target.id;
     writeLocalPref(ACTIVE_KEY, target.id);
     target.state = cloneJson(nativeTarget.state);
     target.timers = cloneJson(nativeTarget.timers);
@@ -458,8 +491,10 @@ export class CustomWidgetStore {
     await this.writeWidgetFile(target);
 
     if (previousId && previousId !== target.id) {
-      await this.syncDefaultFlagUnlocked(previousId, false);
+      this.pendingDemoteIds.add(previousId);
     }
+    await this.flushPendingDemotesUnlocked(target.id);
+    this.syncedActiveId = this.pendingDemoteIds.size === 0 ? target.id : null;
     this.emit();
     return target;
   }
@@ -511,12 +546,15 @@ export class CustomWidgetStore {
       widget.updatedAt = native.updatedAt;
       if (shouldActivate) {
         this.activeId = widget.id;
-        this.syncedActiveId = widget.id;
         writeLocalPref(ACTIVE_KEY, widget.id);
       }
       await this.writeWidgetFile(widget);
-      if (shouldActivate && previousId && previousId !== widget.id) {
-        await this.syncDefaultFlagUnlocked(previousId, false);
+      if (shouldActivate) {
+        if (previousId && previousId !== widget.id) {
+          this.pendingDemoteIds.add(previousId);
+        }
+        await this.flushPendingDemotesUnlocked(widget.id);
+        this.syncedActiveId = this.pendingDemoteIds.size === 0 ? widget.id : null;
       }
     }
     this.emit();
@@ -532,7 +570,7 @@ export class CustomWidgetStore {
     await this.load();
     const hasExplicitState = patch.state !== undefined;
     if (!hasExplicitState) {
-      await this.reconcileFromNative(safeId);
+      await this.reconcileFromNativeUnlocked(safeId);
     }
     const widget = this.require(safeId);
     if (patch.name !== undefined && patch.name.trim()) widget.name = patch.name.trim().slice(0, 40);
@@ -702,7 +740,7 @@ export class CustomWidgetStore {
       // Fall back to local update + pushToNative if native state update is unavailable.
     }
 
-    await this.reconcileFromNative(safeId);
+    await this.reconcileFromNativeUnlocked(safeId);
     const latest = this.require(safeId);
     const nextState = mergeJson(latest.state, state);
     return this.updateUnlocked(safeId, { state: nextState });
@@ -726,7 +764,7 @@ export class CustomWidgetStore {
   ): Promise<{ widget: CustomWidgetMeta; event: SvgTemplateActionEvent }> {
     await this.load();
     const widget = this.require(safeId);
-    await this.reconcileFromNative(safeId);
+    await this.reconcileFromNativeUnlocked(safeId);
 
     const existing = await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }));
     if (!existing.activity || existing.activity.status !== 'active') {
@@ -774,6 +812,7 @@ export class CustomWidgetStore {
       }
     }
 
+    this.pendingDemoteIds.delete(safeId);
     if (this.syncedActiveId === safeId) {
       this.syncedActiveId = null;
     }
@@ -782,6 +821,7 @@ export class CustomWidgetStore {
       this.activeId = nextActive;
       writeLocalPref(ACTIVE_KEY, nextActive);
       if (nextActive) {
+        this.pendingDemoteIds.delete(nextActive);
         await this.syncDefaultFlagUnlocked(nextActive, true);
       }
     }
@@ -804,6 +844,10 @@ export class CustomWidgetStore {
 
   /** Pulls Home Screen widget mutations back into local store when native state is newer. */
   async reconcileFromNative(id?: string): Promise<CustomWidgetMeta[]> {
+    return this.enqueueStoreOp(() => this.reconcileFromNativeUnlocked(id));
+  }
+
+  private async reconcileFromNativeUnlocked(id?: string): Promise<CustomWidgetMeta[]> {
     await this.load();
     const changed: CustomWidgetMeta[] = [];
     try {
@@ -881,6 +925,7 @@ export class CustomWidgetStore {
     this.loading = null;
     this.activeId = readLocalPref(ACTIVE_KEY);
     this.syncedActiveId = null;
+    this.pendingDemoteIds.clear();
     this.mutationQueue = Promise.resolve();
     this.useFallbackStorage = true;
   }
