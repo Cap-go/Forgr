@@ -1481,8 +1481,6 @@ export class CustomWidgetStore {
     }
 
     const prevWidgets = [...this.widgets];
-    let hasPartialDeleteError = false;
-    let partialDeleteError: unknown;
     try {
       if (!this.useFallbackStorage || this.diskBackedIds.has(safeId)) {
         await this.deleteWidgetDir(safeId);
@@ -1505,11 +1503,10 @@ export class CustomWidgetStore {
         throw localError;
       }
       // Partial rmdir removed widget.json before failing on the folder: keep memory aligned
-      // with disk and finish native + active-widget cleanup before propagating the error.
+      // with disk and finish native + active-widget cleanup cleanly without throwing a false error.
+      console.warn(`[CustomWidgetStore] Widget "${safeId}" data removed, but directory cleanup failed:`, localError);
       this.widgets = this.widgets.filter((w) => w.id !== safeId);
       this.diskBackedIds.delete(safeId);
-      hasPartialDeleteError = true;
-      partialDeleteError = localError;
     }
 
     const nativeCleaned = await this.tryEndNativeActivityUnlocked(safeId);
@@ -1541,9 +1538,6 @@ export class CustomWidgetStore {
       }
     }
     this.emit();
-    if (hasPartialDeleteError) {
-      throw partialDeleteError;
-    }
   }
 
   async unlinkApp(appId: string): Promise<void> {

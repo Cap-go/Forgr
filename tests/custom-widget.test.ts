@@ -2795,7 +2795,7 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       activityId: 'legacy-upd-w',
       state: { cups: 1, goal: 8 },
     });
-    localStorage.clear();
+    localStorage.removeItem('forgr_pending_widget_updates_v1');
     legMem.files.set('mapp/widgets-pending-updates.json', '{"legacy-upd-w":true}');
     const legRestarted = new CustomWidgetStore(legMem.fs, CapgoWidgetKit);
     await legRestarted.syncAll();
@@ -2894,10 +2894,10 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       state: { cups: 2, goal: 8 },
     });
 
-    // Sub-case A: native offline when partial rmdir fails -> journal stays intact across restart and syncAll() cleans native
+    // Sub-case A: native offline when partial rmdir fails -> resolves without false error, retains journal across restart, and syncAll() cleans native
     triggerPartialRmdir = true;
     failPartNativeEnd = true;
-    await expect(partStore.delete('partial-offline-w')).rejects.toThrow('EBUSY');
+    await partStore.delete('partial-offline-w');
     expect(partStore.get('partial-offline-w')).toBeUndefined();
     expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('partial-offline-w');
     await partStore.syncAll();
@@ -2909,12 +2909,97 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     await partRestarted.syncAll();
     expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'partial-offline-w' })).activity?.status).toBe('ended');
 
-    // Sub-case B: native online when partial rmdir fails -> widget removed from store and native ended immediately
+    // Sub-case B: native online when partial rmdir fails -> resolves cleanly, removes widget, and ends native immediately
     triggerPartialRmdir = true;
-    await expect(partRestarted.delete('partial-online-w')).rejects.toThrow('EBUSY');
+    await partRestarted.delete('partial-online-w');
     triggerPartialRmdir = false;
     expect(partRestarted.get('partial-online-w')).toBeUndefined();
     expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'partial-online-w' })).activity?.status).toBe('ended');
+
+    // 5b) Claude fallback test gap: rmdir fails + non-ENOENT readFile (EIO) returns 'unknown' and preserves journal safely across both outcomes
+    localStorage.clear();
+    const eioMem = createMemoryFs();
+    let failEioRmdir = false;
+    let unlinkBeforeEio = false;
+    let failEioReadWidget = false;
+    let eioEndCalls = 0;
+    const eioFs = {
+      ...eioMem.fs,
+      readFile: async (opts: { path: string }) => {
+        if (failEioReadWidget && opts.path.endsWith('/widget.json')) {
+          throw Object.assign(new Error('EIO: input/output error'), { code: 'EIO' });
+        }
+        return eioMem.fs.readFile(opts);
+      },
+      rmdir: async (opts: { path: string }) => {
+        if (unlinkBeforeEio) {
+          eioMem.files.delete(`${opts.path}/widget.json`);
+        }
+        if (failEioRmdir) {
+          throw Object.assign(new Error('EIO: rmdir I/O error'), { code: 'EIO' });
+        }
+        return eioMem.fs.rmdir(opts);
+      },
+    };
+    const eioKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      endTemplateActivity: async (opts) => {
+        eioEndCalls += 1;
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
+    };
+    const eioStore = new CustomWidgetStore(eioFs, eioKit);
+    await eioStore.create({
+      id: 'eio-survives-w',
+      name: 'EIO Survives',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+    });
+    await eioStore.create({
+      id: 'eio-unlinked-w',
+      name: 'EIO Unlinked',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+
+    // Outcome A: widget.json survived on disk while both rmdir and stat readFile failed with EIO
+    failEioRmdir = true;
+    unlinkBeforeEio = false;
+    failEioReadWidget = true;
+    eioEndCalls = 0;
+    await expect(eioStore.delete('eio-survives-w')).rejects.toThrow('EIO');
+    expect(eioEndCalls).toBe(0);
+    expect(eioStore.get('eio-survives-w')?.name).toBe('EIO Survives');
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('eio-survives-w');
+
+    // Once I/O recovers, restart + syncAll() sees widget on disk, drops pending delete, and leaves native active
+    failEioRmdir = false;
+    failEioReadWidget = false;
+    const eioRestarted1 = new CustomWidgetStore(eioFs, eioKit);
+    await eioRestarted1.syncAll();
+    expect(eioRestarted1.get('eio-survives-w')?.name).toBe('EIO Survives');
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'eio-survives-w' })).activity?.status).toBe('active');
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).not.toContain('eio-survives-w');
+
+    // Outcome B: widget.json was unlinked before EIO rmdir + EIO readFile -> journal stays armed so restart syncAll() cleans native
+    failEioRmdir = true;
+    unlinkBeforeEio = true;
+    failEioReadWidget = true;
+    eioEndCalls = 0;
+    await expect(eioRestarted1.delete('eio-unlinked-w')).rejects.toThrow('EIO');
+    expect(eioEndCalls).toBe(0);
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).toContain('eio-unlinked-w');
+
+    failEioRmdir = false;
+    unlinkBeforeEio = false;
+    failEioReadWidget = false;
+    const eioRestarted2 = new CustomWidgetStore(eioFs, eioKit);
+    await eioRestarted2.syncAll();
+    expect(eioRestarted2.get('eio-unlinked-w')).toBeUndefined();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'eio-unlinked-w' })).activity?.status).toBe('ended');
+    expect(localStorage.getItem('forgr_pending_widget_deletes_v1')).not.toContain('eio-unlinked-w');
 
     // 6) Claude #3: XML entity decoder handles long zero-padded hex refs and rejects uppercase #X
     expect(parseSvgViewBox('<svg viewBox="&#x00000000000000000031;0 0 170 170"/>', 100, 100)).toEqual({
