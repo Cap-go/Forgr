@@ -280,7 +280,8 @@ private func loadActiveCustomWidgets() -> [ForgrCustomWidgetEntity] {
 @available(iOS 17.0, *)
 private func defaultCustomWidgetEntity() -> ForgrCustomWidgetEntity? {
     let active = activeCustomEnvelopes()
-    let preferred = active.first { (customMetadata(for: $0)["isDefault"] as? Bool) == true } ?? active.first
+    let preferred = active.first { (customMetadata(for: $0)["isDefault"] as? Bool) == true }
+        ?? active.first { customMetadata(for: $0)["isDefault"] == nil }
     return preferred.map(entity(from:))
 }
 
@@ -290,7 +291,8 @@ private func resolveEnvelope(for preferredId: String?) -> StoredTemplateActivity
        let match = active.first(where: { $0.activityId == preferredId }) {
         return match
     }
-    return active.first { (customMetadata(for: $0)["isDefault"] as? Bool) == true } ?? active.first
+    return active.first { (customMetadata(for: $0)["isDefault"] as? Bool) == true }
+        ?? active.first { customMetadata(for: $0)["isDefault"] == nil }
 }
 
 struct ForgrCustomWidgetEntry: TimelineEntry, Sendable {
@@ -377,25 +379,40 @@ struct ForgrCustomTimelineProvider: AppIntentTimelineProvider {
 
 private func svgViewBox(for layout: CapgoResolvedTemplateLayout) -> CGRect {
     let fallback = CGRect(x: 0, y: 0, width: max(layout.width, 1), height: max(layout.height, 1))
-    let pattern = #"<svg\b[^>]*\bviewBox\s*=\s*(?:"([^"]+)"|'([^']+)')"#
-    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-          let match = regex.firstMatch(in: layout.svg, range: NSRange(layout.svg.startIndex..., in: layout.svg))
+    let rootPattern = #"<svg\b([^>]*)>"#
+    let viewBoxPattern = #"(?:^|\s)viewBox\s*=\s*(?:"([^"]+)"|'([^']+)')"#
+    guard let rootRegex = try? NSRegularExpression(pattern: rootPattern, options: [.caseInsensitive]),
+          let rootMatch = rootRegex.firstMatch(in: layout.svg, range: NSRange(layout.svg.startIndex..., in: layout.svg)),
+          rootMatch.range(at: 1).location != NSNotFound
     else {
         return fallback
     }
     let nsString = layout.svg as NSString
+    let attrs = nsString.substring(with: rootMatch.range(at: 1))
+    let nsAttrs = attrs as NSString
+    guard let vbRegex = try? NSRegularExpression(pattern: viewBoxPattern, options: [.caseInsensitive]),
+          let match = vbRegex.firstMatch(in: attrs, range: NSRange(location: 0, length: nsAttrs.length))
+    else {
+        return fallback
+    }
     let rawViewBox: String
     if match.range(at: 1).location != NSNotFound {
-        rawViewBox = nsString.substring(with: match.range(at: 1))
+        rawViewBox = nsAttrs.substring(with: match.range(at: 1))
     } else if match.range(at: 2).location != NSNotFound {
-        rawViewBox = nsString.substring(with: match.range(at: 2))
+        rawViewBox = nsAttrs.substring(with: match.range(at: 2))
     } else {
         return fallback
     }
-    let parts = rawViewBox
+    let tokens = rawViewBox
         .split { $0 == " " || $0 == "," || $0 == "\t" || $0 == "\n" || $0 == "\r" }
-        .compactMap { Double($0) }
-    guard parts.count == 4, parts[2] > 0, parts[3] > 0 else {
+    guard tokens.count == 4 else { return fallback }
+    var parts: [Double] = []
+    parts.reserveCapacity(4)
+    for token in tokens {
+        guard let val = Double(token), val.isFinite else { return fallback }
+        parts.append(val)
+    }
+    guard parts[2] > 0, parts[3] > 0 else {
         return fallback
     }
     return CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
@@ -411,8 +428,8 @@ struct ForgrCustomWidgetView: View {
                 let viewBox = svgViewBox(for: layout)
                 GeometryReader { proxy in
                     let factor = min(
-                        proxy.size.width / max(viewBox.width, 1),
-                        proxy.size.height / max(viewBox.height, 1)
+                        proxy.size.width / viewBox.width,
+                        proxy.size.height / viewBox.height
                     )
                     let renderedWidth = viewBox.width * factor
                     let renderedHeight = viewBox.height * factor
@@ -426,10 +443,10 @@ struct ForgrCustomWidgetView: View {
                         .frame(width: proxy.size.width, height: proxy.size.height)
 
                         ForEach(layout.hotspots, id: \.id) { hotspot in
-                            let hw = max(1, renderedWidth * CGFloat(hotspot.width / Double(max(viewBox.width, 1))))
-                            let hh = max(1, renderedHeight * CGFloat(hotspot.height / Double(max(viewBox.height, 1))))
-                            let cx = insetX + renderedWidth * CGFloat(((hotspot.x - Double(viewBox.minX)) + hotspot.width / 2) / Double(max(viewBox.width, 1)))
-                            let cy = insetY + renderedHeight * CGFloat(((hotspot.y - Double(viewBox.minY)) + hotspot.height / 2) / Double(max(viewBox.height, 1)))
+                            let hw = max(1, CGFloat(hotspot.width) * factor)
+                            let hh = max(1, CGFloat(hotspot.height) * factor)
+                            let cx = insetX + (CGFloat(hotspot.x) - viewBox.minX + CGFloat(hotspot.width) / 2) * factor
+                            let cy = insetY + (CGFloat(hotspot.y) - viewBox.minY + CGFloat(hotspot.height) / 2) * factor
                             hotspotButton(hotspot, layout: layout)
                                 .frame(width: hw, height: hh)
                                 .position(x: cx, y: cy)

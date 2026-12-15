@@ -8,7 +8,7 @@ Personal app builder for iOS and Android (Capacitor 8 + Capgo). Sign in with Cha
 - **Builder agent** on the OpenAI Responses API with the user's plan token. Tools in the `mapp` namespace: list/read/create/write/edit apps, open app, read runtime logs, and bundled **Capgo skills** (`src/skills/*.md`).
 - **Mini apps** are single-file HTML documents stored with `@capacitor/filesystem`, run in a sandboxed iframe with `window.mapp` (storage, haptics, camera, location, notifications, share, clipboard, native HTTP, `ai.chat`). Every change is versioned, Undo restores the previous one.
 - **Three-finger pinch** inside any app opens the switcher: Home, Edit (floating chat), or another app. Spread to go back.
-- **Home Screen widgets** (`@capgo/capacitor-widget-kit`): supports both **Custom Widgets** (AI-designed or starter SVG templates with interactive tap overlays on iOS, labeled action buttons on Android, timers, multi-frame layouts, and bidirectional `mapp.widget.*` sync with tools) and **Quick Launch** (Settings → Widgets → Quick Launch pins tools as Open, Tiny, Regular, or Big buttons). Requires iOS 17+ or Android.
+- **Home Screen widgets** (`@capgo/capacitor-widget-kit`): supports both **Custom Widgets** (AI-designed or starter SVG templates with interactive tap overlays on iOS, labeled action buttons on Android, timers, multi-frame layouts, and bidirectional `mapp.widget.*` sync with tools) and **Quick Launch** (Settings → Home Screen → Quick Launch pins tools as Open, Tiny, Regular, or Big buttons). Requires iOS 17+ or Android.
 - **Capgo live updates** (`@capgo/capacitor-updater`, app `app.capgo.mapp`, channel `production`) ship shell updates OTA.
 
 ## Develop

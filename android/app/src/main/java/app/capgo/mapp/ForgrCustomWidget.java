@@ -104,6 +104,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
             }
 
             String activityId = activity.optString("activityId", "");
+            long renderAtMs = System.currentTimeMillis();
             JSONObject layout = bridge.resolveLayout(activityId, SURFACE_HOME_SCREEN);
             if (layout == null) {
                 renderEmpty(context, views, appWidgetId);
@@ -111,7 +112,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
                 return 0L;
             }
 
-            nextTriggerAt = nextRunningTimerTriggerAt(activity, System.currentTimeMillis());
+            nextTriggerAt = nextRunningTimerTriggerAt(activity, renderAtMs);
 
             JSONObject definition = activity.optJSONObject("definition");
             JSONObject metadata = definition != null ? definition.optJSONObject("metadata") : null;
@@ -202,7 +203,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
             long remainingMs = durationMs - elapsedMs;
             if (remainingMs <= 0L) continue;
             long delayMs = Math.max(1_000L, Math.min(TIMER_REFRESH_INTERVAL_MS, remainingMs + 250L));
-            long triggerAt = nowMs + delayMs;
+            long triggerAt = Math.max(System.currentTimeMillis() + 1_000L, nowMs + delayMs);
             if (triggerAt < earliest) earliest = triggerAt;
         }
         return earliest == Long.MAX_VALUE ? 0L : earliest;
@@ -233,16 +234,18 @@ public class ForgrCustomWidget extends AppWidgetProvider {
     }
 
     private static JSONObject selectActiveWidget(JSONArray activities) {
-        JSONObject firstActive = null;
+        JSONObject firstFallback = null;
         for (int i = 0; i < activities.length(); i += 1) {
             JSONObject item = activities.optJSONObject(i);
             if (item == null || !"active".equals(item.optString("status"))) continue;
-            if (firstActive == null) firstActive = item;
             JSONObject def = item.optJSONObject("definition");
             JSONObject meta = def != null ? def.optJSONObject("metadata") : null;
             if (meta != null && meta.optBoolean("isDefault", false)) return item;
+            if (firstFallback == null && (meta == null || !meta.has("isDefault"))) {
+                firstFallback = item;
+            }
         }
-        return firstActive;
+        return firstFallback;
     }
 
     private static PendingIntent hotspotIntent(
@@ -277,6 +280,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
 
         Intent intent = new Intent(context, CapgoTemplateActionReceiver.class)
             .setAction(CapgoWidgetKitConstants.ACTION_PERFORM_TEMPLATE_ACTION)
+            .setData(Uri.parse("forgr-widget-action://" + appWidgetId + "/" + slot))
             .putExtra(CapgoWidgetKitConstants.EXTRA_ACTIVITY_ID, activityId)
             .putExtra(CapgoWidgetKitConstants.EXTRA_ACTION_ID, actionId);
         if (!sourceId.isEmpty()) {
@@ -285,7 +289,7 @@ public class ForgrCustomWidget extends AppWidgetProvider {
         if (payload != null) {
             intent.putExtra(CapgoWidgetKitConstants.EXTRA_PAYLOAD_JSON, payload.toString());
         }
-        int requestCode = (appWidgetId + ":" + activityId + ":" + actionId + ":" + sourceId).hashCode();
+        int requestCode = appWidgetId * 20 + 10 + slot;
         return PendingIntent.getBroadcast(
             context,
             requestCode,

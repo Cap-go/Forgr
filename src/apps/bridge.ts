@@ -33,6 +33,8 @@ export class AppBridge {
   private readonly ctx: CapabilityContext;
   private disposed = false;
   private widgetSubscribed = false;
+  private flushingWidgets: Promise<void> | null = null;
+  private readonly pendingEventAcks = new Map<string, (handled: boolean) => void>();
   private readonly deliveredWidgetEvents = new Set<string>();
   private readonly onMessage = (event: MessageEvent): void => {
     if (event.source !== this.frame.contentWindow) return;
@@ -68,6 +70,10 @@ export class AppBridge {
     if (this.disposed) return;
     this.disposed = true;
     window.removeEventListener('message', this.onMessage);
+    for (const resolveAck of this.pendingEventAcks.values()) {
+      resolveAck(false);
+    }
+    this.pendingEventAcks.clear();
     const fns = this.disposers.splice(0).reverse();
     for (const fn of fns) {
       try {
@@ -93,6 +99,16 @@ export class AppBridge {
       }
       return;
     }
+    if (msg.__mapp === 'event-ack') {
+      if (msg.name === 'widget.action' && typeof msg.eventId === 'string') {
+        const resolveAck = this.pendingEventAcks.get(msg.eventId);
+        if (resolveAck) {
+          this.pendingEventAcks.delete(msg.eventId);
+          resolveAck(msg.handled === true);
+        }
+      }
+      return;
+    }
     if (msg.__mapp === 'gesture') {
       if (msg.name === 'pinch-in') this.host.openSwitcher();
       return;
@@ -112,8 +128,39 @@ export class AppBridge {
     }
   }
 
-  /** Delivers queued Home Screen widget actions to a listening mini app once and acknowledges them. */
+  /** Delivers queued Home Screen widget actions one at a time and acknowledges only received events. */
   async flushWidgetEvents(): Promise<void> {
+    if (this.flushingWidgets) return this.flushingWidgets;
+    this.flushingWidgets = this.flushWidgetEventsOnce().finally(() => {
+      this.flushingWidgets = null;
+    });
+    return this.flushingWidgets;
+  }
+
+  private emitWidgetEventAndAwaitReceipt(payload: Record<string, unknown> & { eventId: string }): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (this.disposed || !this.widgetSubscribed || !this.frame.contentWindow) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.pendingEventAcks.delete(payload.eventId);
+        resolve(false);
+      }, 2000);
+      this.pendingEventAcks.set(payload.eventId, (handled) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(handled);
+      });
+      this.ctx.emit('widget.action', payload);
+    });
+  }
+
+  private async flushWidgetEventsOnce(): Promise<void> {
     if (this.disposed || !this.widgetSubscribed) return;
     await customWidgetStore.load();
     const owned = customWidgetStore.forApp(this.app.id);
@@ -123,12 +170,10 @@ export class AppBridge {
     if (!pending.length || this.disposed || !this.widgetSubscribed) return;
 
     const sorted = [...pending].sort((a, b) => a.createdAt - b.createdAt);
-    const ackIds: string[] = [];
     for (const ev of sorted) {
+      if (this.disposed || !this.widgetSubscribed) break;
       if (this.deliveredWidgetEvents.has(ev.eventId)) continue;
-      this.deliveredWidgetEvents.add(ev.eventId);
-      ackIds.push(ev.eventId);
-      this.ctx.emit('widget.action', {
+      const handled = await this.emitWidgetEventAndAwaitReceipt({
         eventId: ev.eventId,
         widgetId: ev.activityId,
         actionId: ev.actionId,
@@ -139,9 +184,9 @@ export class AppBridge {
         timers: ev.timers,
         createdAt: ev.createdAt,
       });
-    }
-    if (ackIds.length) {
-      await customWidgetStore.acknowledgeEvents(ackIds);
+      if (!handled) break;
+      this.deliveredWidgetEvents.add(ev.eventId);
+      await customWidgetStore.acknowledgeEvents([ev.eventId]);
     }
   }
 
@@ -158,11 +203,13 @@ export class AppBridge {
 }
 
 type BridgeMessage = {
-  __mapp?: 'call' | 'log' | 'gesture' | 'event' | 'subscribe' | 'unsubscribe';
+  __mapp?: 'call' | 'log' | 'gesture' | 'event' | 'event-ack' | 'subscribe' | 'unsubscribe';
   id?: number;
   method?: string;
   args?: unknown;
   level?: string;
   message?: string;
   name?: string;
+  eventId?: string;
+  handled?: boolean;
 };

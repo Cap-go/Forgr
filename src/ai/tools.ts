@@ -448,10 +448,7 @@ export async function runTool(
       const frames = parseJsonArg<SvgTemplateFrame[]>(args.frames_json ?? args.frames, 'frames_json');
       const actions = parseJsonArg<SvgTemplateActionDefinition[]>(args.actions_json ?? args.actions, 'actions_json');
       const timers = parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json');
-      const state = parseJsonArg<SvgTemplateState>(args.state_json ?? args.state, 'state_json') ?? {};
-      if (!state || typeof state !== 'object' || Array.isArray(state)) {
-        throw new Error('state_json must be a JSON object.');
-      }
+      const state = parseStateArg(args.state_json ?? args.state, true)!;
       const rawErrors = findRawSvgSecurityErrors({
         svg: args.svg,
         frames,
@@ -531,13 +528,9 @@ export async function runTool(
       const timers = args.timers_json !== undefined || args.timers !== undefined
         ? parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json')
         : existing.definition.timers;
-      let explicitState: SvgTemplateState | undefined;
-      if (hasExplicitState) {
-        const parsedState = parseJsonArg<SvgTemplateState>(args.state_json ?? args.state, 'state_json');
-        if (!parsedState || typeof parsedState !== 'object' || Array.isArray(parsedState)) {
-          throw new Error('state_json must be a JSON object.');
-        }
-        explicitState = parsedState;
+      const explicitState = hasExplicitState ? parseStateArg(args.state_json ?? args.state, false) : undefined;
+      if (hasExplicitState && explicitState === undefined) {
+        throw new Error('state_json must be a JSON object.');
       }
       const validationState = explicitState ?? existing.state;
 
@@ -612,6 +605,27 @@ function parseJsonArg<T>(value: unknown, field: string): T | undefined {
   } catch (error) {
     throw new Error(`${field} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+function parseStateArg(value: unknown, defaultEmpty: boolean): SvgTemplateState | undefined {
+  if (value === undefined || value === '') {
+    return defaultEmpty ? {} : undefined;
+  }
+  if (value === null) {
+    throw new Error('state_json must be a JSON object.');
+  }
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value) as unknown;
+    } catch (error) {
+      throw new Error(`state_json is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('state_json must be a JSON object.');
+  }
+  return parsed as SvgTemplateState;
 }
 
 /** Logs are cleared whenever an app (re)loads, so these are fresh. */

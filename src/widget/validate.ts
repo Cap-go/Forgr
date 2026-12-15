@@ -73,10 +73,10 @@ export function ensureSvgRoot(svg: string, width: number, height: number): strin
   if (!trimmed) return '';
   return trimmed.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
     let nextAttrs = attrs;
-    if (!/\bxmlns\s*=/i.test(attrs)) {
+    if (!/(?:^|\s)xmlns\s*=/i.test(attrs)) {
       nextAttrs += ' xmlns="http://www.w3.org/2000/svg"';
     }
-    if (!/\bviewBox\s*=/i.test(attrs)) {
+    if (!/(?:^|\s)viewBox\s*=/i.test(attrs)) {
       nextAttrs += ` viewBox="0 0 ${width} ${height}"`;
     }
     return `<svg${nextAttrs}>`;
@@ -99,11 +99,16 @@ export function parseSvgViewBox(svg: string, fallbackWidth: number, fallbackHeig
   const safeW = Math.max(fallbackWidth, 1);
   const safeH = Math.max(fallbackHeight, 1);
   const fallback: SvgViewBox = { minX: 0, minY: 0, width: safeW, height: safeH };
-  const match = /<svg\b[^>]*\bviewBox\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(String(svg ?? ''));
-  const raw = match?.[1] ?? match?.[2];
+  const rootMatch = /<svg\b([^>]*)>/i.exec(String(svg ?? ''));
+  const attrs = rootMatch?.[1];
+  if (!attrs) return fallback;
+  const match = /(?:^|\s)viewBox\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
+  const raw = (match?.[1] ?? match?.[2])?.trim();
   if (!raw) return fallback;
-  const parts = raw.trim().split(/[\s,]+/).map(Number);
-  if (parts.length !== 4 || !parts.every(Number.isFinite) || parts[2] <= 0 || parts[3] <= 0) {
+  const tokens = raw.split(/[\s,]+/);
+  if (tokens.length !== 4 || tokens.some((t) => !t)) return fallback;
+  const parts = tokens.map(Number);
+  if (!parts.every(Number.isFinite) || parts[2] <= 0 || parts[3] <= 0) {
     return fallback;
   }
   return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };

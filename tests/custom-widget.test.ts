@@ -22,6 +22,7 @@ type WidgetKitAdapter = import('../src/widget/custom').WidgetKitAdapter;
 const { STARTER_WIDGETS } = await import('../src/widget/templates');
 const {
   MAX_WIDGET_HOTSPOTS,
+  ensureSvgRoot,
   findRawSvgSecurityErrors,
   normalizeWidgetInput,
   parseSvgViewBox,
@@ -31,7 +32,7 @@ const {
 } = await import('../src/widget/validate');
 const { AppBridge } = await import('../src/apps/bridge');
 const { runtimeSource } = await import('../src/apps/runtime');
-const { widget: widgetCapGroup } = await import('../src/apps/capabilities/widget');
+const { widget: widgetCapGroup, resolveAppWidgetId } = await import('../src/apps/capabilities/widget');
 const { runTool } = await import('../src/ai/tools');
 const { peekWidgetLaunch, acknowledgeWidgetLaunch } = await import('../src/widget/sync');
 const { appStore } = await import('../src/apps/store');
@@ -701,8 +702,16 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       },
     };
     const posted: Array<{ __mapp?: string; name?: string; payload?: unknown }> = [];
+    const sendToBridge = (data: unknown) => {
+      for (const fn of messageHandlers) fn({ source: fakeContentWindow, data });
+    };
     const fakeContentWindow = {
-      postMessage: (msg: { __mapp?: string; name?: string; payload?: unknown }) => { posted.push(msg); },
+      postMessage: (msg: { __mapp?: string; name?: string; payload?: { eventId?: string } }) => {
+        posted.push(msg);
+        if (msg.__mapp === 'event' && msg.name === 'widget.action' && msg.payload?.eventId) {
+          sendToBridge({ __mapp: 'event-ack', name: 'widget.action', eventId: msg.payload.eventId, handled: true });
+        }
+      },
     };
     const fakeFrame = { contentWindow: fakeContentWindow } as unknown as HTMLIFrameElement;
     const bridge = new AppBridge(fakeFrame, unlinkCtx.app, {
@@ -711,9 +720,6 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       openEditor: () => undefined,
       openSwitcher: () => undefined,
     });
-    const sendToBridge = (data: unknown) => {
-      for (const fn of messageHandlers) fn({ source: fakeContentWindow, data });
-    };
 
     try {
       sendToBridge({ __mapp: 'subscribe', name: 'widget.action' });
@@ -1361,5 +1367,336 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     expect(updateEndIdx).toBeGreaterThanOrEqual(0);
     expect(reconcileListIdx).toBeGreaterThan(updateEndIdx);
     expect(restartedStore.require('b').state).toEqual({ cups: 1, goal: 12 });
+  });
+
+  test('validates viewBox and state roots, preserves empty default for restricted drafts, receipts mid-batch unsubscribe, and recovers durable native state', async () => {
+    // 1) parseSvgViewBox and ensureSvgRoot ignore data-viewBox and reject partial/non-finite tokens
+    const withDataAttr = '<svg data-viewBox="100 100 170 170"><rect width="170" height="170"/></svg>';
+    expect(ensureSvgRoot(withDataAttr, 170, 170)).toContain('viewBox="0 0 170 170"');
+    const mixedAttrs = '<svg viewBox="0 0 170 170" data-viewBox="100 100 170 170"><rect width="170" height="170"/></svg>';
+    expect(parseSvgViewBox(mixedAttrs, 360, 170)).toEqual({ minX: 0, minY: 0, width: 170, height: 170 });
+    expect(parseSvgViewBox('<svg viewBox="0 0 x 100 200"/>', 170, 170)).toEqual({ minX: 0, minY: 0, width: 170, height: 170 });
+
+    // 2) widget.set, widget.setState, create_widget, and update_widget reject null/array/scalar state roots while keeping {} valid
+    const capCtx = {
+      app: {
+        id: 'stateApp',
+        name: 'State App',
+        emoji: '🧪',
+        color: '#0a84ff',
+        description: '',
+        createdAt: 1,
+        updatedAt: 1,
+        version: 1,
+      },
+      native: true,
+      emit: () => undefined,
+      onDispose: () => undefined,
+      host: {
+        goHome: () => undefined,
+        openEditor: () => undefined,
+        requestSecret: async () => ({ saved: false }),
+      },
+    };
+    const setCap = widgetCapGroup.capabilities.find((c) => c.name === 'widget.set')!;
+    const setStateCap = widgetCapGroup.capabilities.find((c) => c.name === 'widget.setState')!;
+    const validSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="10" y="40">ok</text></svg>';
+
+    for (const bad of [null, [1, 2], 'bad', 42]) {
+      await expect(setCap.run({ name: 'Bad', size: 'small', svg: validSvg, state: bad }, capCtx)).rejects.toThrow('plain JSON object');
+    }
+    await setCap.run({ name: 'Good', size: 'small', svg: validSvg, state: { count: 4 } }, capCtx);
+    for (const bad of [null, undefined, [1], 'str', 1]) {
+      await expect(setStateCap.run({ state: bad, opts: { merge: false } }, capCtx)).rejects.toThrow('plain JSON object');
+    }
+    const emptyReset = (await setStateCap.run({ state: {}, opts: { merge: false } }, capCtx)) as { state: Record<string, unknown> };
+    expect(emptyReset.state).toEqual({});
+
+    for (const badJson of ['null', '[1,2]', '"str"', '123']) {
+      await expect(runTool('create_widget', {
+        name: 'Bad AI',
+        size: 'small',
+        svg: validSvg,
+        state_json: badJson,
+      }, { openApp: async () => undefined, settle: async () => undefined })).rejects.toThrow('JSON object');
+    }
+    const createdTool = JSON.parse(await runTool('create_widget', {
+      name: 'Empty State AI',
+      size: 'small',
+      svg: validSvg,
+      state_json: '{}',
+    }, { openApp: async () => undefined, settle: async () => undefined })) as { id: string };
+    await expect(runTool('update_widget', {
+      id: createdTool.id,
+      state_json: 'null',
+    }, { openApp: async () => undefined, settle: async () => undefined })).rejects.toThrow('JSON object');
+
+    // 3) Restricted link create_widget on empty store leaves getActiveId() null and isDefault false across update_widget & reload
+    localStorage.clear();
+    customWidgetStore.resetMemoryOnly();
+    const restrictedCtx = {
+      openApp: async () => undefined,
+      openWidget: async () => undefined,
+      settle: async () => undefined,
+      restricted: { createdIds: new Set<string>(), createdWidgetIds: new Set<string>() },
+    };
+    const draftCreated = JSON.parse(await runTool('create_widget', {
+      name: 'Draft Link Widget',
+      size: 'small',
+      svg: validSvg,
+      state_json: '{"v":1}',
+    }, restrictedCtx)) as { id: string };
+    expect(customWidgetStore.getActiveId()).toBeNull();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: draftCreated.id })).activity?.definition.metadata?.isDefault).toBe(false);
+
+    await runTool('update_widget', {
+      id: draftCreated.id,
+      name: 'Draft Link Updated',
+    }, restrictedCtx);
+    expect(customWidgetStore.getActiveId()).toBeNull();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: draftCreated.id })).activity?.definition.metadata?.isDefault).toBe(false);
+
+    const reloadedLinkStore = new CustomWidgetStore({
+      readdir: async () => { throw new Error('IndexedDB unavailable'); },
+      readFile: async () => ({ data: '' }),
+      writeFile: async () => ({ uri: 'file://unused' }),
+      rmdir: async () => undefined,
+    });
+    await reloadedLinkStore.load();
+    expect(reloadedLinkStore.getActiveId()).toBeNull();
+
+    // 4) AppBridge.flushWidgetEvents stops on mid-batch unsubscribe and preserves unreceived events
+    localStorage.clear();
+    customWidgetStore.resetMemoryOnly();
+    await setCap.run({
+      name: 'Batch App Widget',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="10" y="40">{{state.n}}</text></svg>',
+      hotspots: [{ id: 'tap', actionId: 'inc', x: 0, y: 0, width: 170, height: 170, label: 'Inc', role: 'button' }],
+      actions: [{ id: 'inc', patches: [{ op: 'increment', path: 'n', amount: 1 }] }],
+      state: { n: 0 },
+    }, capCtx);
+    const batchWidgetId = resolveAppWidgetId(capCtx);
+    await CapgoWidgetKit.performTemplateAction({ activityId: batchWidgetId, actionId: 'inc', sourceId: 'tap' });
+    await CapgoWidgetKit.performTemplateAction({ activityId: batchWidgetId, actionId: 'inc', sourceId: 'tap' });
+
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+    const messageHandlers = new Set<(e: { source: unknown; data: unknown }) => void>();
+    (globalThis as unknown as { window: unknown }).window = {
+      addEventListener: (ev: string, fn: (e: { source: unknown; data: unknown }) => void) => {
+        if (ev === 'message') messageHandlers.add(fn);
+      },
+      removeEventListener: (ev: string, fn: (e: { source: unknown; data: unknown }) => void) => {
+        if (ev === 'message') messageHandlers.delete(fn);
+      },
+    };
+    let activeListener = true;
+    const deliveredIds: string[] = [];
+    const sendBridge = (data: unknown) => {
+      for (const fn of messageHandlers) fn({ source: fakeWin, data });
+    };
+    const fakeWin = {
+      postMessage: (msg: { __mapp?: string; name?: string; payload?: { eventId?: string } }) => {
+        if (msg.__mapp === 'event' && msg.name === 'widget.action' && msg.payload?.eventId) {
+          if (!activeListener) {
+            sendBridge({ __mapp: 'event-ack', name: 'widget.action', eventId: msg.payload.eventId, handled: false });
+            return;
+          }
+          deliveredIds.push(msg.payload.eventId);
+          activeListener = false;
+          sendBridge({ __mapp: 'unsubscribe', name: 'widget.action' });
+          sendBridge({ __mapp: 'event-ack', name: 'widget.action', eventId: msg.payload.eventId, handled: true });
+        }
+      },
+    };
+    const bridge = new AppBridge({ contentWindow: fakeWin } as unknown as HTMLIFrameElement, capCtx.app, {
+      requestSecret: async () => ({ saved: false }),
+      goHome: () => undefined,
+      openEditor: () => undefined,
+      openSwitcher: () => undefined,
+    });
+    try {
+      sendBridge({ __mapp: 'subscribe', name: 'widget.action' });
+      await bridge.flushWidgetEvents();
+      expect(deliveredIds).toHaveLength(1);
+      const stillPending = await customWidgetStore.listPendingEvents([batchWidgetId]);
+      expect(stillPending).toHaveLength(1);
+      expect(stillPending[0].eventId).not.toBe(deliveredIds[0]);
+
+      activeListener = true;
+      sendBridge({ __mapp: 'subscribe', name: 'widget.action' });
+      await bridge.flushWidgetEvents();
+      expect(deliveredIds).toHaveLength(2);
+      expect(await customWidgetStore.listPendingEvents([batchWidgetId])).toHaveLength(0);
+    } finally {
+      bridge.dispose();
+      if (prevWindow === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+      else (globalThis as unknown as { window?: unknown }).window = prevWindow;
+    }
+
+    // 5) Disk ownership across transient writes, updateUnlocked rollback, pendingNativeUpdates, pendingNativeDeletes, syncAll emit, and bounded re-list
+    localStorage.clear();
+    const memFs = createMemoryFs();
+    let failWrite = false;
+    let failUpdateCall = false;
+    let failEndCall = false;
+    let emitOnChangeCount = 0;
+    let delayedEventAvailable = false;
+    let delayListCount = 0;
+    let simulateDelayedGap = false;
+
+    const durableFs = {
+      ...memFs.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failWrite) throw new Error('IndexedDB unavailable');
+        return memFs.fs.writeFile(opts);
+      },
+    };
+    const baseSpy = createSpyKit();
+    const durableKit: WidgetKitAdapter = {
+      ...baseSpy.kit,
+      updateTemplateActivity: async (opts) => {
+        if (failUpdateCall) throw new Error('native update offline');
+        if (simulateDelayedGap && opts.activityId === 'gap-w') {
+          simulateDelayedGap = false;
+          const res = await CapgoWidgetKit.updateTemplateActivity(opts);
+          // Bump native revision without immediately emitting event in store.events; reveal it on 2nd re-list.
+          const raw = JSON.parse(localStorage.getItem('capgo-widget-kit-preview-store-v2')!) as {
+            activities: Record<string, { revision: number }>;
+          };
+          raw.activities['gap-w'].revision = res.activity!.revision + 1;
+          localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(raw));
+          res.activity!.revision = raw.activities['gap-w'].revision;
+          return res;
+        }
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+      endTemplateActivity: async (opts) => {
+        if (failEndCall) throw new Error('native delete offline');
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
+      listTemplateEvents: async (opts) => {
+        if (opts?.activityId === 'gap-w' && delayedEventAvailable) {
+          delayListCount += 1;
+          if (delayListCount === 3) {
+            delayedEventAvailable = false;
+            await CapgoWidgetKit.performTemplateAction({ activityId: 'gap-w', actionId: 'add-cup', sourceId: 'add-cup' });
+          }
+        }
+        return CapgoWidgetKit.listTemplateEvents(opts);
+      },
+    };
+
+    const durableStore = new CustomWidgetStore(durableFs, durableKit);
+    const unsubDurable = durableStore.onChange(() => { emitOnChangeCount += 1; });
+    await durableStore.create({
+      id: 'disk-w',
+      name: 'Disk Own',
+      size: 'small',
+      appId: 'app-to-unlink',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: true,
+    });
+
+    // Transient write failure propagates & rolls back updateUnlocked (preserves appId for unlinkApp retry)
+    failWrite = true;
+    await expect(durableStore.unlinkApp('app-to-unlink')).rejects.toThrow('IndexedDB unavailable');
+    expect(durableStore.require('disk-w').appId).toBe('app-to-unlink');
+
+    // Recovery succeeds and deletes from disk (even after prior transient error)
+    failWrite = false;
+    failUpdateCall = true;
+    await durableStore.unlinkApp('app-to-unlink');
+    expect(durableStore.require('disk-w').appId).toBeUndefined();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'disk-w' })).activity?.definition.metadata?.appId).toBe('app-to-unlink');
+
+    // Recover failed native unlink during syncAll
+    failUpdateCall = false;
+    const syncedRestart = new CustomWidgetStore(durableFs, durableKit);
+    await syncedRestart.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'disk-w' })).activity?.definition.metadata?.appId).toBeNull();
+
+    // Pending native delete persists across restart when endTemplateActivity fails, and cleans up on syncAll
+    await syncedRestart.create({
+      id: 'del-persist',
+      name: 'Delete Persist',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    failEndCall = true;
+    await syncedRestart.delete('del-persist');
+    expect(memFs.files.has('mapp/widgets/del-persist/widget.json')).toBe(false);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'del-persist' })).activity?.status).toBe('active');
+    failEndCall = false;
+    const syncedRestart2 = new CustomWidgetStore(durableFs, durableKit);
+    await syncedRestart2.syncAll();
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'del-persist' })).activity?.status).toBe('ended');
+
+    // Pending demotion is recorded before writeWidgetFile so setActive retry completes even after writeFile fails
+    await durableStore.create({
+      id: 'disk-w2',
+      name: 'Disk Two',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: false,
+    });
+    failWrite = true;
+    await expect(durableStore.setActive('disk-w2')).rejects.toThrow('IndexedDB unavailable');
+    failWrite = false;
+    await durableStore.setActive('disk-w2');
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'disk-w' })).activity?.definition.metadata?.isDefault).toBe(false);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'disk-w2' })).activity?.definition.metadata?.isDefault).toBe(true);
+
+    // Quota error in saveFallbackMap propagates and rolls back deletion in memory
+    unsubDurable();
+    const fallbackStore = new CustomWidgetStore({
+      readdir: async () => { throw new Error('IndexedDB unavailable'); },
+      readFile: async () => ({ data: '' }),
+      writeFile: async () => ({ uri: 'file://unused' }),
+      rmdir: async () => undefined,
+    });
+    await fallbackStore.create({
+      id: 'quota-w',
+      name: 'Quota Widget',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    const setItemSpy = spyOn(localStorage, 'setItem').mockImplementation((key: string) => {
+      if (key === 'forgr_custom_widgets_v1') throw new Error('QuotaExceededError');
+    });
+    try {
+      await expect(fallbackStore.delete('quota-w')).rejects.toThrow('QuotaExceededError');
+      expect(fallbackStore.get('quota-w')).toBeDefined();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // syncAll emits onChange when per-widget scan adopts newer native state & bounded re-list recovers delayed event
+    await durableStore.create({
+      id: 'gap-w',
+      name: 'Gap Widget',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 3, goal: 8 },
+    });
+    const scanStore = new CustomWidgetStore(durableFs, durableKit);
+    await scanStore.load();
+    let scanEmits = 0;
+    const unsubScan = scanStore.onChange(() => { scanEmits += 1; });
+    await CapgoWidgetKit.performTemplateAction({ activityId: 'gap-w', actionId: 'add-cup', sourceId: 'add-cup' });
+    await scanStore.syncAll();
+    expect(scanEmits).toBeGreaterThanOrEqual(1);
+    unsubScan();
+
+    delayedEventAvailable = true;
+    delayListCount = 0;
+    simulateDelayedGap = true;
+    const gapRecovered = await durableStore.setState('gap-w', { goal: 12 }, true);
+    expect(gapRecovered.state.cups).toBe(5);
+    expect(gapRecovered.state.goal).toBe(12);
   });
 });

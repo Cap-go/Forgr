@@ -36,7 +36,7 @@ import { DEVICE, SECURE_STORE } from '../platform';
 import { customWidgetStore, type CustomWidgetMeta } from '../widget/custom';
 import { loadWidgetConfig, saveWidgetConfig, type WidgetSize } from '../widget/layout';
 import { acknowledgeWidgetLaunch, peekWidgetLaunch, syncWidget } from '../widget/sync';
-import { svgToDataUri } from '../widget/validate';
+import { parseSvgViewBox, svgToDataUri } from '../widget/validate';
 import { buildCustomWidgetsSheet, buildWidgetSettings, buildWidgetsTabs } from './widget-sheet';
 import { nativeNavigationState, supportsNativeSidebar } from './native-navigation-state';
 
@@ -78,6 +78,7 @@ export class Shell {
   private sheet = h('cap-sheet-content', { class: 'chat-sheet' });
   private bubble = h('button', { class: 'bubble hidden', 'aria-label': 'Open Forgr chat' }, icon('sparkles'));
   private modalLayer = h('div', { class: 'modal-layer hidden' });
+  private modalCleanup: (() => void) | null = null;
   private toastEl = h('div', { class: 'toast off', role: 'status', 'aria-live': 'polite' });
   private pendingPresent = 0;
   private composerObserver = new ResizeObserver(([entry]) => {
@@ -193,8 +194,9 @@ export class Shell {
       if (active) void this.openFromWidget();
     });
     void syncWidget(appStore.list());
-    void customWidgetStore.syncAll();
-    void this.openFromWidget();
+    void this.openFromWidget().finally(() => {
+      void customWidgetStore.syncAll();
+    });
 
     if (Capacitor.isNativePlatform()) {
       // The widget intent fires this when Forgr is already on screen. Resume does not.
@@ -367,9 +369,14 @@ export class Shell {
           h('strong', {}, `Delete ${app.name}?`),
           h('span', { class: 'footnote' }, `The tool and its data are removed from this ${DEVICE}. This cannot be undone.`)),
         h('button', { class: 'row center danger', onclick: async () => {
+          try {
+            await customWidgetStore.unlinkApp(app.id);
+          } catch (error) {
+            this.toast(error instanceof Error ? error.message : 'Could not unlink widget');
+            return;
+          }
           close();
           if (this.currentAppId === app.id) this.goHome();
-          await customWidgetStore.unlinkApp(app.id);
           await appStore.delete(app.id);
         } }, 'Delete Tool')),
       h('div', { class: 'group' }, h('button', { class: 'row center strong', onclick: close }, 'Cancel')),
@@ -498,6 +505,14 @@ export class Shell {
         const wanted = link.app.toLowerCase();
         const app = appStore.list().find((a) => a.id === link.app || a.name.toLowerCase() === wanted);
         if (!app) {
+          if (link.action === 'open' && link.widget) {
+            await customWidgetStore.reconcileFromNative(link.widget).catch(() => undefined);
+            if (customWidgetStore.get(link.widget)) {
+              this.dismissPresentedSheet();
+              this.showWidget('custom', link.widget);
+              return;
+            }
+          }
           this.toast(`No tool called "${link.app}"`);
           return;
         }
@@ -516,6 +531,10 @@ export class Shell {
       }
       case 'widget': {
         await customWidgetStore.reconcileFromNative(link.id).catch(() => undefined);
+        if (link.id && !customWidgetStore.get(link.id)) {
+          this.toast('Widget not found');
+          return;
+        }
         this.dismissPresentedSheet();
         this.showWidget('custom', link.id);
         return;
@@ -1083,12 +1102,26 @@ export class Shell {
     this.sendBtn.setAttribute('aria-label', 'Stop');
     this.updateChrome();
 
-    const currentWidget = this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
-    const current = !currentWidget && this.currentAppId ? appStore.get(this.currentAppId) : undefined;
+    const current = this.currentAppId ? appStore.get(this.currentAppId) : undefined;
+    const currentWidget = !current && this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+    const allApps = appStore.list();
+    const allWidgets = customWidgetStore.list();
+    const promptApps = restricted
+      ? allApps.filter((a) => restricted.createdIds.has(a.id))
+      : allApps;
+    const promptWidgets = restricted
+      ? allWidgets.filter((w) => restricted.createdWidgetIds.has(w.id))
+      : current
+        ? allWidgets.filter((w) => w.appId === current.id)
+        : allWidgets;
+    const scopedCurrent = restricted && current && !restricted.createdIds.has(current.id) ? undefined : current;
+    const scopedWidget = restricted && currentWidget && !restricted.createdWidgetIds.has(currentWidget.id)
+      ? undefined
+      : currentWidget;
     try {
       const answer = await this.agent(
         conversation.messages,
-        buildInstructions(current, appStore.list(), customWidgetStore.list(), currentWidget),
+        buildInstructions(scopedCurrent, promptApps, promptWidgets, scopedWidget),
         {
           openApp: async (id) => {
             if (this.currentAppId === id && this.frame) await this.reloadCurrent();
@@ -1097,8 +1130,10 @@ export class Shell {
             this.updateChrome();
           },
           openWidget: async (id, explicit = false) => {
-            this.editingWidgetId = id;
-            this.updateChrome();
+            if (!this.currentAppId) {
+              this.editingWidgetId = id;
+              this.updateChrome();
+            }
             if (explicit || !this.sheetOpen) this.showWidget('custom', id);
           },
           settle: () => new Promise((r) => window.setTimeout(r, 1200)),
@@ -1283,12 +1318,19 @@ export class Shell {
 
   // ---------------------------------------------------------------- modals
 
+  private runModalCleanup(): void {
+    const cleanup = this.modalCleanup;
+    this.modalCleanup = null;
+    cleanup?.();
+  }
+
   /**
    * Modal sheets use Capgo Sheets: drag down (or tap outside) to dismiss,
    * safe areas and keyboard handled by the library.
    */
   private showModal(build: (close: () => void) => Array<Node | null>, variant: 'sheet' | 'action' = 'sheet'): void {
     cancelAnimationFrame(this.pendingPresent);
+    this.runModalCleanup();
     this.modalLayer.replaceChildren();
     const sheet = document.createElement('cap-sheet') as CapSheet;
     sheet.setAttribute('content-placement', 'bottom');
@@ -1313,6 +1355,7 @@ export class Shell {
       // Let the dismiss animation finish before removing it.
       window.setTimeout(() => {
         if (this.modalLayer.contains(sheet)) {
+          this.runModalCleanup();
           this.modalLayer.replaceChildren();
           this.modalLayer.classList.add('hidden');
           this.syncNativeNavigation();
@@ -1348,7 +1391,7 @@ export class Shell {
           h('p', { class: 'secondary-text' }, 'When you send a message, it goes straight from your phone to OpenAI with your own ChatGPT account, with no server in between. With your permission, OpenAI receives:'),
           h('ul', { class: 'consent-list' },
             h('li', {}, 'Your messages and the photos or files you attach'),
-            h('li', {}, 'The code and errors of the tool you are working on'),
+            h('li', {}, 'The code, errors, and linked custom widget details (names, descriptions, linked tools) you are working on'),
             h('li', {}, 'What your tools ask the AI when they use it')),
           h('p', { class: 'secondary-text' }, `Saved keys and passwords are never sent. OpenAI handles this data under its privacy policy. If a tool you make uses cloud storage or sharing, only that tool's shared data is kept on Forgr Cloud.`),
           h('button', { class: 'btn mono', onclick: () => { settle(true); close(); } }, 'Allow'),
@@ -1454,7 +1497,7 @@ export class Shell {
         h('div', { class: 'group' },
           hasAiConsent()
             ? h('button', { class: 'row danger', onclick: () => { setAiConsent(false); close(); this.toast('AI data sharing turned off'); } },
-              h('div', { class: 'row-body' }, h('span', { class: 'row-title' }, 'Stop Sharing with OpenAI'), h('span', { class: 'row-sub' }, 'Allowed: messages, tool code and tool AI requests go to OpenAI')))
+              h('div', { class: 'row-body' }, h('span', { class: 'row-title' }, 'Stop Sharing with OpenAI'), h('span', { class: 'row-sub' }, 'Allowed: messages, tool code, widget metadata and tool AI requests go to OpenAI')))
             : h('button', { class: 'row accent', onclick: () => { close(); void this.askAiConsent(); } },
               h('div', { class: 'row-body' }, h('span', { class: 'row-title' }, 'Review AI Data Sharing'), h('span', { class: 'row-sub' }, 'Off: nothing is sent to the AI')))),
         h('p', { class: 'group-footer' }, 'Your tools, chats and files stay on this phone. We do not receive them.'),
@@ -1512,6 +1555,7 @@ export class Shell {
     let customSize: WidgetSize = (selectedId ? customWidgetStore.get(selectedId)?.size : undefined) ?? 'medium';
     let statusText: string | null = null;
     let timerId = 0;
+    let lastHotspotSignature = '';
 
     void customWidgetStore.reconcileFromNative().then((changed) => {
       if (changed.length && body.isConnected) paint();
@@ -1522,11 +1566,33 @@ export class Shell {
     let renderedTab: 'custom' | 'launcher' | null = null;
     let closeModal = () => undefined;
 
+    const hotspotSignature = (widget: CustomWidgetMeta): string => {
+      const resolved = customWidgetStore.resolvePreview(widget);
+      const vb = parseSvgViewBox(resolved?.svg ?? '', resolved?.width ?? 170, resolved?.height ?? 170);
+      return JSON.stringify({
+        vb,
+        hotspots: (resolved?.hotspots ?? []).map((item) => [
+          item.id,
+          item.actionId,
+          item.role ?? '',
+          item.label ?? '',
+          item.x,
+          item.y,
+          item.width,
+          item.height,
+        ]),
+      });
+    };
+
     const refreshPreviewImage = () => {
       if (activeTab !== 'custom') return;
       const widgets = customWidgetStore.list();
       const selected = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
       if (!selected) return;
+      if (hotspotSignature(selected) !== lastHotspotSignature) {
+        paint();
+        return;
+      }
       const resolved = customWidgetStore.resolvePreview(selected);
       const img = body.querySelector<HTMLImageElement>('.w-svg-img');
       if (img && resolved?.svg) {
@@ -1596,6 +1662,8 @@ export class Shell {
         } else if (!selectedId && widgets.length) {
           selectedId = customWidgetStore.getActiveId() ?? widgets[0].id;
         }
+        const selectedWidget = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
+        lastHotspotSignature = selectedWidget ? hotspotSignature(selectedWidget) : '';
         syncTimer(widgets);
 
         body.replaceChildren(buildCustomWidgetsSheet({
@@ -1616,43 +1684,63 @@ export class Shell {
             paint();
           },
           onAction: async (widget, hotspot) => {
-            try {
-              if (hotspot.role === 'link') {
-                await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload).catch(() => undefined);
-                if (widget.appId && appStore.get(widget.appId)) {
-                  closeModal();
-                  if (this.currentAppId === widget.appId && this.bridge) {
-                    void this.bridge.flushWidgetEvents();
-                  } else {
-                    await this.openApp(widget.appId);
-                  }
-                  return;
+            const actionWidgetId = widget.id;
+            if (hotspot.role === 'link') {
+              let actionOk = false;
+              try {
+                await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
+                actionOk = true;
+              } catch (error) {
+                this.toast(error instanceof Error ? error.message : 'Action failed');
+              }
+              if (widget.appId && appStore.get(widget.appId)) {
+                closeModal();
+                if (this.currentAppId === widget.appId && this.bridge) {
+                  void this.bridge.flushWidgetEvents();
+                } else {
+                  await this.openApp(widget.appId);
                 }
-                statusText = `Triggered "${hotspot.label ?? hotspot.actionId}"`;
-                paint();
                 return;
               }
+              if (selectedId === actionWidgetId) {
+                statusText = actionOk ? `Triggered "${hotspot.label ?? hotspot.actionId}"` : null;
+                paint();
+              }
+              return;
+            }
+            try {
               const res = await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
               haptic();
-              statusText = `Ran "${hotspot.label ?? hotspot.actionId}" · rev ${res.widget.revision}`;
+              if (selectedId === actionWidgetId) {
+                statusText = `Ran "${hotspot.label ?? hotspot.actionId}" · rev ${res.widget.revision}`;
+              }
               paint();
             } catch (error) {
               this.toast(error instanceof Error ? error.message : 'Action failed');
             }
           },
           onSetActive: async (widget) => {
+            const targetWidgetId = widget.id;
             try {
-              await customWidgetStore.setActive(widget.id);
+              await customWidgetStore.setActive(targetWidgetId);
               haptic();
-              statusText = 'Set as active Home Screen widget';
+              if (selectedId === targetWidgetId) {
+                statusText = 'Set as active Home Screen widget';
+              }
               paint();
             } catch (error) {
-              statusText = null;
+              if (selectedId === targetWidgetId) {
+                statusText = null;
+              }
               this.toast(error instanceof Error ? error.message : 'Could not set active widget');
               paint();
             }
           },
           onEdit: (widget) => {
+            if (this.running) {
+              this.toast('Finish the current request first');
+              return;
+            }
             closeModal();
             if (this.currentAppId) this.goHome();
             if (widget) this.openChat(null, '', widget.id);
@@ -1687,13 +1775,18 @@ export class Shell {
                 definition: tpl.definition,
                 state: tpl.state,
                 origin: 'template',
-                activate: true,
+                activate: false,
               });
-              await customWidgetStore.setActive(created.id);
               selectedId = created.id;
               customSize = created.size;
-              statusText = `Added ${created.name}`;
-              haptic();
+              try {
+                await customWidgetStore.setActive(created.id);
+                statusText = `Added ${created.name}`;
+                haptic();
+              } catch (activationError) {
+                statusText = `Added ${created.name} (not active yet — tap Use on Home Screen to retry)`;
+                this.toast(activationError instanceof Error ? activationError.message : 'Widget added, but could not activate yet');
+              }
               paint();
             } catch (error) {
               this.toast(error instanceof Error ? error.message : 'Could not add widget');
@@ -1704,17 +1797,27 @@ export class Shell {
       }
 
       if (focusKey) {
-        const escaped = focusKey.replace(/["\\]/g, '\\$&');
-        const nextTarget = (focusContainer === tabsWrap ? tabsWrap : body)
-          .querySelector<HTMLElement>(`[data-focus-key="${escaped}"]`);
+        const scope = focusContainer === tabsWrap ? tabsWrap : body;
+        const nextTarget = Array.from(scope.querySelectorAll<HTMLElement>('[data-focus-key]'))
+          .find((el) => el.dataset.focusKey === focusKey);
         nextTarget?.focus({ preventScroll: true });
       }
     };
 
+    const unsubStore = customWidgetStore.onChange(() => {
+      if (!body.isConnected || this.modalLayer.classList.contains('hidden')) return;
+      paint();
+    });
+
     this.showModal((close) => {
       closeModal = () => {
-        window.clearInterval(timerId);
+        this.runModalCleanup();
         close();
+      };
+      this.modalCleanup = () => {
+        window.clearInterval(timerId);
+        timerId = 0;
+        unsubStore();
       };
       paint();
       return [
@@ -1733,6 +1836,7 @@ export class Shell {
   private dismissPresentedSheet(): void {
     const sheet = this.modalLayer.querySelector('cap-sheet') as CapSheet | null;
     if (!sheet) return;
+    this.runModalCleanup();
     sheet.dismiss();
     this.modalLayer.classList.add('hidden');
     this.syncNativeNavigation();
@@ -1743,11 +1847,15 @@ export class Shell {
     if (this.widgetLaunching) return false;
     this.widgetLaunching = true;
     try {
-      await customWidgetStore.reconcileFromNative();
-      void this.bridge?.flushWidgetEvents();
       const launch = await peekWidgetLaunch();
-      if (!launch || document.body.classList.contains('onboarding-open')) return false;
+      if (!launch || document.body.classList.contains('onboarding-open')) {
+        await customWidgetStore.reconcileFromNative().catch(() => undefined);
+        void this.bridge?.flushWidgetEvents();
+        return false;
+      }
       await acknowledgeWidgetLaunch(launch.messageIds);
+      await customWidgetStore.reconcileFromNative(launch.widgetId).catch(() => undefined);
+      void this.bridge?.flushWidgetEvents();
       this.dismissPresentedSheet();
       if (!launch.appId) {
         if (launch.widgetId && customWidgetStore.get(launch.widgetId)) {
@@ -1760,6 +1868,8 @@ export class Shell {
       if (appStore.get(launch.appId)) {
         if (this.currentAppId !== launch.appId) await this.openApp(launch.appId);
         else void this.bridge?.flushWidgetEvents();
+      } else if (launch.widgetId && customWidgetStore.get(launch.widgetId)) {
+        this.showWidget('custom', launch.widgetId);
       }
       return true;
     } finally {
@@ -1797,6 +1907,7 @@ export class Shell {
     if (this.pendingPresent) {
       cancelAnimationFrame(this.pendingPresent);
       this.pendingPresent = 0;
+      this.runModalCleanup();
       this.modalLayer.replaceChildren();
       this.modalLayer.classList.add('hidden');
       this.syncNativeNavigation();

@@ -226,7 +226,7 @@ export function buildCustomWidgetsSheet(options: {
         type: 'button',
         'data-focus-key': 'action:active',
         class: isActive ? 'row' : 'row accent',
-        onclick: () => { if (!isActive) options.onSetActive(selected); },
+        onclick: () => options.onSetActive(selected),
       },
       h('span', { class: 'row-title' }, isActive ? 'Active on Home Screen' : 'Use on Home Screen'),
       isActive ? icon('check', 'icon row-icon on') : icon('widget', 'icon row-icon')),
@@ -311,6 +311,6 @@ export function buildCustomWidgetsSheet(options: {
   root.append(templateGroup);
 
   root.append(h('p', { class: 'group-footer' },
-    'Touch and hold your Home Screen, tap + → Forgr → Custom Widget. On iPhone, long-press the widget and tap Edit Widget to pick which one appears.'));
+    'On iPhone, touch and hold your Home Screen, tap + → Forgr → Custom Widget, then long-press to Edit Widget. On Android, open your launcher’s Widgets picker and select Forgr Custom Widget.'));
   return root;
 }

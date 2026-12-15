@@ -46,9 +46,21 @@ function runtime(manifest: Manifest): void {
       else p.resolve(data.result);
     }
     if (data?.__mapp === 'event' && data.name) {
-      listeners.get(data.name)?.forEach((fn) => {
+      const set = listeners.get(data.name);
+      const callbacks = set ? Array.from(set) : [];
+      let handled = false;
+      for (const fn of callbacks) {
+        // Re-check membership because an earlier listener can unsubscribe remaining handlers mid-dispatch.
+        if (!set?.has(fn)) continue;
+        handled = true;
         try { fn(data.payload); } catch (e) { console.error(e); }
-      });
+      }
+      if (data.name === 'widget.action' && data.payload && typeof data.payload === 'object') {
+        const eventId = (data.payload as { eventId?: unknown }).eventId;
+        if (typeof eventId === 'string') {
+          host.postMessage({ __mapp: 'event-ack', name: data.name, eventId, handled }, '*');
+        }
+      }
     }
     if (data?.__mapp === 'safe-area' && data.insets) {
       for (const side of ['top', 'right', 'bottom', 'left']) {

@@ -60,6 +60,13 @@ function ownedWidgetOrNull(ctx: CapabilityContext, id: string) {
   return widget;
 }
 
+function assertPlainStateObject(value: unknown, label: string): SvgTemplateState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`"${label}" must be a plain JSON object.`);
+  }
+  return value as SvgTemplateState;
+}
+
 export const widget: CapabilityGroup = {
   group: 'widget',
   plugin: '@capgo/capacitor-widget-kit',
@@ -79,7 +86,8 @@ export const widget: CapabilityGroup = {
         });
         if (rawErrors.length) throw new Error(rawErrors.join(' '));
 
-        const hasExplicitState = Boolean(args.state && typeof args.state === 'object' && !Array.isArray(args.state));
+        const hasExplicitState = args.state !== undefined;
+        const explicitState = hasExplicitState ? assertPlainStateObject(args.state, 'state') : undefined;
         if (existingBefore && !hasExplicitState) {
           await customWidgetStore.reconcileFromNative(id);
         }
@@ -99,7 +107,7 @@ export const widget: CapabilityGroup = {
           actions: Array.isArray(args.actions) ? (args.actions as SvgTemplateActionDefinition[]) : existing?.definition.actions,
           timers: Array.isArray(args.timers) ? (args.timers as SvgTemplateTimerDefinition[]) : existing?.definition.timers,
         });
-        const validationState = hasExplicitState ? (args.state as SvgTemplateState) : (existing?.state ?? {});
+        const validationState = explicitState ?? existing?.state ?? {};
         const check = validateWidgetDefinition(definition, validationState);
         if (!check.valid) throw new Error(check.errors.join(' '));
 
@@ -111,7 +119,7 @@ export const widget: CapabilityGroup = {
           appId: ctx.app.id,
           backgroundColor: normalizeHexColor(args.backgroundColor, existing?.backgroundColor ?? '#1c1c1e'),
           definition,
-          ...(hasExplicitState ? { state: args.state as SvgTemplateState } : {}),
+          ...(hasExplicitState ? { state: explicitState } : {}),
           origin: existing?.origin ?? 'app',
         });
         return {
@@ -133,7 +141,7 @@ export const widget: CapabilityGroup = {
         const id = resolveAppWidgetId(ctx, optStr(opts, 'id') ?? optStr(args, 'id'));
         const existing = ownedWidgetOrNull(ctx, id);
         if (!existing) throw new Error(`Widget "${id}" does not exist yet. Call mapp.widget.set first.`);
-        const nextState = obj(args, 'state') as SvgTemplateState;
+        const nextState = assertPlainStateObject(args.state, 'state');
         const updated = await customWidgetStore.setState(id, nextState, opts.merge !== false);
         return {
           id: updated.id,
