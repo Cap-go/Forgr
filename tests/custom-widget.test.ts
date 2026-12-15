@@ -734,56 +734,53 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     }
   });
 
-  test('startup syncAll skips updateTemplateActivity on active widgets, delete propagates transient unavailability, and setState recovers from interleaved actions', async () => {
-    const createMemoryFs = () => {
-      const files = new Map<string, string>();
-      return {
-        files,
-        fs: {
-          readdir: async ({ path }: { path: string }) => {
-            const prefix = `${path}/`;
-            const dirs = new Set<string>();
-            for (const key of files.keys()) {
-              if (!key.startsWith(prefix)) continue;
-              const rest = key.slice(prefix.length).split('/')[0];
-              if (rest) dirs.add(rest);
-            }
-            return {
-              files: [...dirs].map((name) => ({ name, type: 'directory' as const, size: 0, mtime: 0, uri: `file://${prefix}${name}` })),
-            };
-          },
-          readFile: async ({ path }: { path: string }) => {
-            const data = files.get(path);
-            if (data === undefined) throw Object.assign(new Error('File does not exist'), { code: 'ENOENT' });
-            return { data };
-          },
-          writeFile: async ({ path, data }: { path: string; data: string | Blob }) => {
-            files.set(path, typeof data === 'string' ? data : await data.text());
-            return { uri: `file://${path}` };
-          },
-          rmdir: async ({ path }: { path: string }) => {
-            const prefix = `${path}/`;
-            for (const key of [...files.keys()]) {
-              if (key === path || key.startsWith(prefix)) files.delete(key);
-            }
-          },
+  const createMemoryFs = () => {
+    const files = new Map<string, string>();
+    return {
+      files,
+      fs: {
+        readdir: async ({ path }: { path: string }) => {
+          const prefix = `${path}/`;
+          const dirs = new Set<string>();
+          for (const key of files.keys()) {
+            if (!key.startsWith(prefix)) continue;
+            const rest = key.slice(prefix.length).split('/')[0];
+            if (rest) dirs.add(rest);
+          }
+          return {
+            files: [...dirs].map((name) => ({ name, type: 'directory' as const, size: 0, mtime: 0, uri: `file://${prefix}${name}` })),
+          };
         },
-      };
+        readFile: async ({ path }: { path: string }) => {
+          const data = files.get(path);
+          if (data === undefined) throw Object.assign(new Error('File does not exist'), { code: 'ENOENT' });
+          return { data };
+        },
+        writeFile: async ({ path, data }: { path: string; data: string | Blob }) => {
+          files.set(path, typeof data === 'string' ? data : await data.text());
+          return { uri: `file://${path}` };
+        },
+        rmdir: async ({ path }: { path: string }) => {
+          const prefix = `${path}/`;
+          for (const key of [...files.keys()]) {
+            if (key === path || key.startsWith(prefix)) files.delete(key);
+          }
+        },
+      },
     };
+  };
 
-    // 1) syncAll skips updateTemplateActivity for active native activities even when openUrl differs,
-    //    and initializes missing native activities via startTemplateWidget.
-    let updateCalls = 0;
-    let startCalls = 0;
-    const syncKit: WidgetKitAdapter = {
+  const createSpyKit = () => {
+    const counts = { startCalls: 0, updateCalls: 0 };
+    const kit: WidgetKitAdapter = {
       getTemplateActivity: (opts) => CapgoWidgetKit.getTemplateActivity(opts),
       listTemplateActivities: () => CapgoWidgetKit.listTemplateActivities(),
       startTemplateWidget: async (opts) => {
-        startCalls += 1;
+        counts.startCalls += 1;
         return CapgoWidgetKit.startTemplateWidget(opts);
       },
       updateTemplateActivity: async (opts) => {
-        updateCalls += 1;
+        counts.updateCalls += 1;
         return CapgoWidgetKit.updateTemplateActivity(opts);
       },
       endTemplateActivity: (opts) => CapgoWidgetKit.endTemplateActivity(opts),
@@ -792,6 +789,13 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       acknowledgeTemplateEvents: (opts) => CapgoWidgetKit.acknowledgeTemplateEvents(opts),
       reloadWidgets: (opts) => CapgoWidgetKit.reloadWidgets(opts),
     };
+    return { counts, kit };
+  };
+
+  test('startup syncAll skips updateTemplateActivity on active widgets, delete propagates transient unavailability, and setState recovers from interleaved actions', async () => {
+    // 1) syncAll skips updateTemplateActivity for active native activities even when openUrl differs,
+    //    and initializes missing native activities via startTemplateWidget.
+    const { counts, kit: syncKit } = createSpyKit();
     const memFs1 = createMemoryFs();
     const syncStoreA = new CustomWidgetStore(memFs1.fs, syncKit);
     await syncStoreA.create({
@@ -816,12 +820,12 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     delete rawStore.activities['sync-missing'];
     localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(rawStore));
 
-    updateCalls = 0;
-    startCalls = 0;
+    counts.updateCalls = 0;
+    counts.startCalls = 0;
     const syncStoreB = new CustomWidgetStore(memFs1.fs, syncKit);
     await syncStoreB.syncAll();
-    expect(updateCalls).toBe(0);
-    expect(startCalls).toBe(1);
+    expect(counts.updateCalls).toBe(0);
+    expect(counts.startCalls).toBe(1);
     expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'sync-missing' })).activity?.status).toBe('active');
 
     // 2) Transient "Filesystem unavailable" error in deleteWidgetDir propagates without switching
@@ -892,5 +896,120 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     const nativeAfter = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'water-race' })).activity;
     expect(nativeAfter?.state.cups).toBe(4);
     expect(nativeAfter?.state.goal).toBe(10);
+  });
+
+  test('guards syncedActiveId in syncAll, ignores stale events if initial list fails, and serializes concurrent setState calls', async () => {
+    // 1) syncAll leaves syncedActiveId unset if native isDefault is false, so setActive repairs it.
+    const memFs1 = createMemoryFs();
+    const { counts, kit: activeSpyKit } = createSpyKit();
+    const storeA = new CustomWidgetStore(memFs1.fs, activeSpyKit);
+    await storeA.create({
+      id: 'stale-default',
+      name: 'Stale Default',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: true,
+    });
+
+    const rawStore = JSON.parse(localStorage.getItem('capgo-widget-kit-preview-store-v2')!) as {
+      activities: Record<string, { definition: { metadata?: Record<string, unknown> } }>;
+    };
+    rawStore.activities['stale-default'].definition.metadata = {
+      ...rawStore.activities['stale-default'].definition.metadata,
+      isDefault: false,
+    };
+    localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(rawStore));
+
+    counts.updateCalls = 0;
+    const storeB = new CustomWidgetStore(memFs1.fs, activeSpyKit);
+    await storeB.syncAll();
+    expect(counts.updateCalls).toBe(0);
+
+    await storeB.setActive('stale-default');
+    expect(counts.updateCalls).toBe(1);
+    const repaired = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'stale-default' })).activity;
+    expect(repaired?.definition.metadata?.isDefault).toBe(true);
+
+    // 2) Initial listTemplateEvents failure disables event replay so historical events are not re-applied on non-action revision jump.
+    const memFs2 = createMemoryFs();
+    let failInitialEventList = false;
+    let injectNonActionBump = false;
+    let nonActionUpdateAttempts = 0;
+    const nonActionKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      listTemplateEvents: async (opts) => {
+        if (failInitialEventList) {
+          failInitialEventList = false;
+          throw new Error('transient event query error');
+        }
+        return CapgoWidgetKit.listTemplateEvents(opts);
+      },
+      updateTemplateActivity: async (opts) => {
+        nonActionUpdateAttempts += 1;
+        if (injectNonActionBump) {
+          injectNonActionBump = false;
+          await CapgoWidgetKit.updateTemplateActivity({
+            activityId: opts.activityId,
+            state: { cups: 5, goal: 8 },
+          });
+        }
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const staleGuardStore = new CustomWidgetStore(memFs2.fs, nonActionKit);
+    await staleGuardStore.create({
+      id: 'fail-list-w',
+      name: 'Fail List Guard',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    const actionRes = await CapgoWidgetKit.performTemplateAction({
+      activityId: 'fail-list-w',
+      actionId: 'add-cup',
+      sourceId: 'add-cup',
+    });
+    await CapgoWidgetKit.acknowledgeTemplateEvents({ eventIds: [actionRes.event.eventId] });
+    await staleGuardStore.setState('fail-list-w', { cups: 5 }, true);
+
+    failInitialEventList = true;
+    injectNonActionBump = true;
+    nonActionUpdateAttempts = 0;
+    const afterNonAction = await staleGuardStore.setState('fail-list-w', { goal: 12 }, true);
+    expect(nonActionUpdateAttempts).toBe(1);
+    expect(afterNonAction.state.cups).toBe(5);
+    expect(afterNonAction.state.goal).toBe(12);
+
+    // 3) Overlapping concurrent setState(merge=true) calls on the same widget serialize per widget id.
+    const memFs3 = createMemoryFs();
+    const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 12));
+    const delayedKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      getTemplateActivity: async (opts) => {
+        await delay();
+        return CapgoWidgetKit.getTemplateActivity(opts);
+      },
+      updateTemplateActivity: async (opts) => {
+        await delay();
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const concurrentStore = new CustomWidgetStore(memFs3.fs, delayedKit);
+    await concurrentStore.create({
+      id: 'concurrent-w',
+      name: 'Concurrent State',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { a: 0, b: 0 },
+    });
+
+    await Promise.all([
+      concurrentStore.setState('concurrent-w', { a: 1 }, true),
+      concurrentStore.setState('concurrent-w', { b: 1 }, true),
+    ]);
+    expect(concurrentStore.require('concurrent-w').state).toEqual({ a: 1, b: 1 });
+    const nativeConcurrent = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'concurrent-w' })).activity;
+    expect(nativeConcurrent?.state).toEqual({ a: 1, b: 1 });
   });
 });

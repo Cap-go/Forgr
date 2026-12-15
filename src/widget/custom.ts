@@ -165,12 +165,26 @@ export class CustomWidgetStore {
   private syncedActiveId: string | null = null;
   private listeners = new Set<Listener>();
   private useFallbackStorage = false;
+  private writeQueues = new Map<string, Promise<unknown>>();
   private readonly fs: WidgetFsAdapter;
   private readonly kit: WidgetKitAdapter;
 
   constructor(fs: WidgetFsAdapter = Filesystem, kit: WidgetKitAdapter = CapgoWidgetKit) {
     this.fs = fs;
     this.kit = kit;
+  }
+
+  private enqueueWidgetOp<T>(id: string, task: () => Promise<T>): Promise<T> {
+    const safeId = assertSafeWidgetId(id);
+    const previous = this.writeQueues.get(safeId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(task);
+    const tail = run.then(() => undefined, () => undefined);
+    this.writeQueues.set(safeId, tail);
+    return run.finally(() => {
+      if (this.writeQueues.get(safeId) === tail) {
+        this.writeQueues.delete(safeId);
+      }
+    });
   }
 
   onChange(fn: Listener): () => void {
@@ -388,7 +402,9 @@ export class CustomWidgetStore {
           widget.updatedAt = native.updatedAt;
           await this.writeWidgetFile(widget);
         }
-        if (widget.id === activeId) this.syncedActiveId = activeId;
+        if (widget.id === activeId && native.definition.metadata?.isDefault === true) {
+          this.syncedActiveId = activeId;
+        }
       }
     }
   }
@@ -498,6 +514,10 @@ export class CustomWidgetStore {
 
   async update(id: string, patch: UpdateCustomWidgetPatch): Promise<CustomWidgetMeta> {
     const safeId = assertSafeWidgetId(id);
+    return this.enqueueWidgetOp(safeId, () => this.updateUnlocked(safeId, patch));
+  }
+
+  private async updateUnlocked(safeId: string, patch: UpdateCustomWidgetPatch): Promise<CustomWidgetMeta> {
     await this.load();
     const hasExplicitState = patch.state !== undefined;
     if (!hasExplicitState) {
@@ -559,29 +579,40 @@ export class CustomWidgetStore {
   }
 
   /**
-   * Updates widget state locally and natively.
+   * Updates widget state locally and natively, serialized per widget id.
    * When `merge` is true, compares native revisions before and after `updateTemplateActivity` and
    * replays any newly arrived template action events if a Home Screen tap landed mid-update.
    */
   async setState(id: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
     const safeId = assertSafeWidgetId(id);
+    return this.enqueueWidgetOp(safeId, () => this.setStateUnlocked(safeId, state, merge));
+  }
+
+  private async setStateUnlocked(safeId: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
     await this.load();
     const widget = this.require(safeId);
     if (!merge) {
-      return this.update(safeId, { state: cloneJson(state) });
+      return this.updateUnlocked(safeId, { state: cloneJson(state) });
     }
 
+    const MAX_MERGE_ATTEMPTS = 3;
     try {
-      const beforeEvents = await this.kit.listTemplateEvents({ activityId: safeId }).catch(() => ({ events: [] }));
-      const knownEventIds = new Set(beforeEvents.events.map((e) => e.eventId));
+      let knownEventIds: Set<string> | null = null;
+      try {
+        const beforeEvents = await this.kit.listTemplateEvents({ activityId: safeId });
+        knownEventIds = new Set(beforeEvents.events.map((e) => e.eventId));
+      } catch {
+        knownEventIds = null;
+      }
       const beforeRes = await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }));
       if (beforeRes.activity && beforeRes.activity.status === 'active') {
+        const initialBeforeUpdatedAt = beforeRes.activity.updatedAt;
         let beforeRev = beforeRes.activity.revision;
         let baseState = cloneJson(beforeRes.activity.state);
         const defWithMeta = this.definitionWithMeta(widget);
         const openUrl = widgetOpenUrl(widget);
 
-        for (let attempt = 0; attempt < 3; attempt += 1) {
+        for (let attempt = 0; attempt < MAX_MERGE_ATTEMPTS; attempt += 1) {
           const mergedState = mergeJson(baseState, state);
           const res = await this.kit.updateTemplateActivity({
             activityId: safeId,
@@ -591,15 +622,20 @@ export class CustomWidgetStore {
           });
           const applied = res.activity;
           if (!applied) break;
-          if (applied.revision > beforeRev + 1 && attempt < 2) {
+          if (applied.revision > beforeRev + 1 && knownEventIds !== null) {
             const afterEvents = await this.kit.listTemplateEvents({ activityId: safeId }).catch(() => ({ events: [] }));
-            const newEvents = afterEvents.events.filter((e) => !knownEventIds.has(e.eventId));
+            const newEvents = afterEvents.events.filter(
+              (e) => !knownEventIds!.has(e.eventId) && e.createdAt >= initialBeforeUpdatedAt,
+            );
             for (const ev of afterEvents.events) knownEventIds.add(ev.eventId);
             if (newEvents.length > 0) {
-              const latestEvent = [...newEvents].sort((a, b) => b.createdAt - a.createdAt)[0];
-              baseState = cloneJson(latestEvent.state);
-              beforeRev = applied.revision;
-              continue;
+              if (attempt < MAX_MERGE_ATTEMPTS - 1) {
+                const latestEvent = [...newEvents].sort((a, b) => b.createdAt - a.createdAt)[0];
+                baseState = cloneJson(latestEvent.state);
+                beforeRev = applied.revision;
+                continue;
+              }
+              console.warn(`[CustomWidgetStore] Exhausted ${MAX_MERGE_ATTEMPTS} setState merge retries for widget "${safeId}" after concurrent action.`);
             }
           }
           widget.state = cloneJson(applied.state);
@@ -619,7 +655,7 @@ export class CustomWidgetStore {
     await this.reconcileFromNative(safeId);
     const latest = this.require(safeId);
     const nextState = mergeJson(latest.state, state);
-    return this.update(safeId, { state: nextState });
+    return this.updateUnlocked(safeId, { state: nextState });
   }
 
   async performAction(
@@ -628,17 +664,27 @@ export class CustomWidgetStore {
     sourceId?: string,
     payload?: JsonObject,
   ): Promise<{ widget: CustomWidgetMeta; event: SvgTemplateActionEvent }> {
-    await this.load();
-    const widget = this.require(id);
-    await this.reconcileFromNative(id);
+    const safeId = assertSafeWidgetId(id);
+    return this.enqueueWidgetOp(safeId, () => this.performActionUnlocked(safeId, actionId, sourceId, payload));
+  }
 
-    const existing = await this.kit.getTemplateActivity({ activityId: id }).catch(() => ({ activity: null }));
+  private async performActionUnlocked(
+    safeId: string,
+    actionId: string,
+    sourceId?: string,
+    payload?: JsonObject,
+  ): Promise<{ widget: CustomWidgetMeta; event: SvgTemplateActionEvent }> {
+    await this.load();
+    const widget = this.require(safeId);
+    await this.reconcileFromNative(safeId);
+
+    const existing = await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }));
     if (!existing.activity || existing.activity.status !== 'active') {
       await this.pushToNative(widget);
     }
 
     const res = await this.kit.performTemplateAction({
-      activityId: id,
+      activityId: safeId,
       actionId,
       ...(sourceId ? { sourceId } : {}),
       ...(payload ? { payload } : {}),
@@ -656,6 +702,10 @@ export class CustomWidgetStore {
 
   async delete(id: string): Promise<void> {
     const safeId = assertSafeWidgetId(id);
+    return this.enqueueWidgetOp(safeId, () => this.deleteUnlocked(safeId));
+  }
+
+  private async deleteUnlocked(safeId: string): Promise<void> {
     await this.load();
     const existing = this.get(safeId);
     if (!existing) return;
@@ -792,6 +842,7 @@ export class CustomWidgetStore {
     this.loading = null;
     this.activeId = readLocalPref(ACTIVE_KEY);
     this.syncedActiveId = null;
+    this.writeQueues.clear();
     this.useFallbackStorage = true;
   }
 }
