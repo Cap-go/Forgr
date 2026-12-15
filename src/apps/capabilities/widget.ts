@@ -79,7 +79,7 @@ export const widget: CapabilityGroup = {
       run: async (args, ctx) => {
         await customWidgetStore.load();
         const id = resolveAppWidgetId(ctx, optStr(args, 'id'));
-        const existingBefore = ownedWidgetOrNull(ctx, id);
+        ownedWidgetOrNull(ctx, id);
         const rawErrors = findRawSvgSecurityErrors({
           svg: args.svg,
           frames: args.frames,
@@ -88,40 +88,41 @@ export const widget: CapabilityGroup = {
 
         const hasExplicitState = args.state !== undefined;
         const explicitState = hasExplicitState ? assertPlainStateObject(args.state, 'state') : undefined;
-        if (existingBefore && !hasExplicitState) {
-          await customWidgetStore.reconcileFromNative(id);
-        }
-        const existing = ownedWidgetOrNull(ctx, id);
 
-        const size = normalizeWidgetSize(args.size, existing?.size ?? 'medium');
-        const definition = normalizeWidgetInput({
-          id,
-          size,
-          svg: typeof args.svg === 'string' ? args.svg : existing?.definition.layouts.homeScreen?.svg,
-          frames: Array.isArray(args.frames) ? (args.frames as SvgTemplateFrame[]) : existing?.definition.layouts.homeScreen?.frames,
-          frameIdPath: optStr(args, 'frameIdPath') ?? existing?.definition.layouts.homeScreen?.frameIdPath,
-          defaultFrameId: optStr(args, 'defaultFrameId') ?? existing?.definition.layouts.homeScreen?.defaultFrameId,
-          width: typeof args.width === 'number' ? args.width : existing?.definition.layouts.homeScreen?.width,
-          height: typeof args.height === 'number' ? args.height : existing?.definition.layouts.homeScreen?.height,
-          hotspots: Array.isArray(args.hotspots) ? (args.hotspots as SvgTemplateHotspot[]) : existing?.definition.layouts.homeScreen?.hotspots,
-          actions: Array.isArray(args.actions) ? (args.actions as SvgTemplateActionDefinition[]) : existing?.definition.actions,
-          timers: Array.isArray(args.timers) ? (args.timers as SvgTemplateTimerDefinition[]) : existing?.definition.timers,
-        });
-        const validationState = explicitState ?? existing?.state ?? {};
-        const check = validateWidgetDefinition(definition, validationState);
-        if (!check.valid) throw new Error(check.errors.join(' '));
+        const saved = await customWidgetStore.upsertWith(id, (existing) => {
+          if (existing && existing.appId !== ctx.app.id) {
+            throw new Error(`Widget "${id}" does not belong to this tool.`);
+          }
+          const size = normalizeWidgetSize(args.size, existing?.size ?? 'medium');
+          const definition = normalizeWidgetInput({
+            id,
+            size,
+            svg: typeof args.svg === 'string' ? args.svg : existing?.definition.layouts.homeScreen?.svg,
+            frames: Array.isArray(args.frames) ? (args.frames as SvgTemplateFrame[]) : existing?.definition.layouts.homeScreen?.frames,
+            frameIdPath: optStr(args, 'frameIdPath') ?? existing?.definition.layouts.homeScreen?.frameIdPath,
+            defaultFrameId: optStr(args, 'defaultFrameId') ?? existing?.definition.layouts.homeScreen?.defaultFrameId,
+            width: typeof args.width === 'number' ? args.width : existing?.definition.layouts.homeScreen?.width,
+            height: typeof args.height === 'number' ? args.height : existing?.definition.layouts.homeScreen?.height,
+            hotspots: Array.isArray(args.hotspots) ? (args.hotspots as SvgTemplateHotspot[]) : existing?.definition.layouts.homeScreen?.hotspots,
+            actions: Array.isArray(args.actions) ? (args.actions as SvgTemplateActionDefinition[]) : existing?.definition.actions,
+            timers: Array.isArray(args.timers) ? (args.timers as SvgTemplateTimerDefinition[]) : existing?.definition.timers,
+          });
+          const validationState = explicitState ?? existing?.state ?? {};
+          const check = validateWidgetDefinition(definition, validationState);
+          if (!check.valid) throw new Error(check.errors.join(' '));
 
-        const saved = await customWidgetStore.upsert(id, {
-          name: optStr(args, 'name') ?? existing?.name ?? ctx.app.name,
-          emoji: optStr(args, 'emoji') ?? existing?.emoji ?? ctx.app.emoji,
-          color: normalizeHexColor(args.color, existing?.color ?? ctx.app.color),
-          size,
-          appId: ctx.app.id,
-          backgroundColor: normalizeHexColor(args.backgroundColor, existing?.backgroundColor ?? '#1c1c1e'),
-          definition,
-          ...(hasExplicitState ? { state: explicitState } : {}),
-          origin: existing?.origin ?? 'app',
-        });
+          return {
+            name: optStr(args, 'name') ?? existing?.name ?? ctx.app.name,
+            emoji: optStr(args, 'emoji') ?? existing?.emoji ?? ctx.app.emoji,
+            color: normalizeHexColor(args.color, existing?.color ?? ctx.app.color),
+            size,
+            appId: ctx.app.id,
+            backgroundColor: normalizeHexColor(args.backgroundColor, existing?.backgroundColor ?? '#1c1c1e'),
+            definition,
+            ...(hasExplicitState ? { state: explicitState } : {}),
+            ...(!existing ? { origin: 'app' as const } : {}),
+          };
+        }, { reconcileBeforeRead: !hasExplicitState });
         return {
           id: saved.id,
           revision: saved.revision,

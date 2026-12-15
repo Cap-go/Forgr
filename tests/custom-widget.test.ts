@@ -2088,4 +2088,173 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     expect(nativeAfterQueuedRollback?.state.cups).toBe(10);
     failDelRollbackRmdir = false;
   });
+
+  test('retries pending activation across restart, serializes widget.set omitted fields via upsertWith, and preserves late action / failed restore across delete rollback', async () => {
+    const validSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="10" y="40">{{state.cups}}</text></svg>';
+
+    // 1) Failed native start on create({ activate: true }) persists pendingActiveId and activates on restart syncAll (including replacing prior active)
+    localStorage.clear();
+    const actRetryMem = createMemoryFs();
+    let failNativeStart = true;
+    const actRetryKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      startTemplateWidget: async (opts) => {
+        if (failNativeStart) throw new Error('native offline');
+        return CapgoWidgetKit.startTemplateWidget(opts);
+      },
+    };
+    const actRetryStore = new CustomWidgetStore(actRetryMem.fs, actRetryKit);
+    const offlineFirst = await actRetryStore.create({
+      id: 'offline-first-w',
+      name: 'Offline First',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: true,
+    });
+    expect(actRetryStore.getActiveId()).toBeNull();
+
+    failNativeStart = false;
+    const actRetryRestarted = new CustomWidgetStore(actRetryMem.fs, actRetryKit);
+    await actRetryRestarted.syncAll();
+    expect(actRetryRestarted.getActiveId()).toBe(offlineFirst.id);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: offlineFirst.id })).activity?.definition.metadata?.isDefault).toBe(true);
+
+    // Also test replacing an existing active widget when create({ activate: true }) fails natively
+    failNativeStart = true;
+    const offlineSecond = await actRetryRestarted.create({
+      id: 'offline-second-w',
+      name: 'Offline Second',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+      activate: true,
+    });
+    expect(actRetryRestarted.getActiveId()).toBe(offlineFirst.id);
+
+    failNativeStart = false;
+    const actRetryRestarted2 = new CustomWidgetStore(actRetryMem.fs, actRetryKit);
+    await actRetryRestarted2.syncAll();
+    expect(actRetryRestarted2.getActiveId()).toBe(offlineSecond.id);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: offlineSecond.id })).activity?.definition.metadata?.isDefault).toBe(true);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: offlineFirst.id })).activity?.definition.metadata?.isDefault).toBe(false);
+
+    // 2) Overlapping mapp.widget.set calls resolve omitted fields inside mutation queue without clobbering each other
+    localStorage.clear();
+    customWidgetStore.resetMemoryOnly();
+    const ctxConcurrent = makeAppCtx('concurrentSet', 'Initial Tool Name');
+    await cap('widget.set').run({
+      name: 'Initial Widget',
+      size: 'small',
+      backgroundColor: '#1c1c1e',
+      svg: validSvg,
+      state: { cups: 0 },
+    }, ctxConcurrent);
+    await Promise.all([
+      cap('widget.set').run({ name: 'Renamed Concurrent' }, ctxConcurrent),
+      cap('widget.set').run({ backgroundColor: '#123456' }, ctxConcurrent),
+    ]);
+    const mergedConcurrent = customWidgetStore.require('app-concurrentSet');
+    expect(mergedConcurrent.name).toBe('Renamed Concurrent');
+    expect(mergedConcurrent.backgroundColor).toBe('#123456');
+
+    // Also verify async delayed upsertWith read-modify-update serialization
+    const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
+    const delayedMem = createMemoryFs();
+    const delayedKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      updateTemplateActivity: async (opts) => {
+        await delay();
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const delayedUpsertStore = new CustomWidgetStore(delayedMem.fs, delayedKit);
+    await delayedUpsertStore.create({
+      id: 'atomic-upsert-w',
+      name: 'Orig',
+      backgroundColor: '#111111',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    await Promise.all([
+      delayedUpsertStore.upsertWith('atomic-upsert-w', (ex) => ({ name: 'Updated Name', backgroundColor: ex!.backgroundColor })),
+      delayedUpsertStore.upsertWith('atomic-upsert-w', (ex) => ({ name: ex!.name, backgroundColor: '#222222' })),
+    ]);
+    expect(delayedUpsertStore.require('atomic-upsert-w').name).toBe('Updated Name');
+    expect(delayedUpsertStore.require('atomic-upsert-w').backgroundColor).toBe('#222222');
+
+    // 3) Late Home Screen action between preDeleteNative read and endTemplateActivity is preserved on rmdir rollback
+    localStorage.clear();
+    const lateMem = createMemoryFs();
+    let injectLateTap = true;
+    let failLateRmdir = true;
+    let failLateRestore = false;
+    const lateFs = {
+      ...lateMem.fs,
+      rmdir: async (opts: { path: string }) => {
+        if (failLateRmdir) throw new Error('Permission denied');
+        return lateMem.fs.rmdir(opts);
+      },
+    };
+    const lateKit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      endTemplateActivity: async (opts) => {
+        if (injectLateTap && opts.activityId === 'late-tap-w') {
+          injectLateTap = false;
+          await CapgoWidgetKit.performTemplateAction({
+            activityId: opts.activityId,
+            actionId: 'add-cup',
+            sourceId: 'add-cup',
+          });
+        }
+        return CapgoWidgetKit.endTemplateActivity(opts);
+      },
+      startTemplateWidget: async (opts) => {
+        if (failLateRestore) throw new Error('restore failed');
+        return CapgoWidgetKit.startTemplateWidget(opts);
+      },
+    };
+    const lateStore = new CustomWidgetStore(lateFs, lateKit);
+    await lateStore.create({
+      id: 'late-tap-w',
+      name: 'Late Tap',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+    await expect(lateStore.delete('late-tap-w')).rejects.toThrow('Permission denied');
+    expect(lateStore.require('late-tap-w').state.cups).toBe(3);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'late-tap-w' })).activity?.state.cups).toBe(3);
+    failLateRmdir = false;
+
+    // 4) Failed native restore during delete rollback still persists newer state to disk and recovers on restart syncAll()
+    await lateStore.create({
+      id: 'fail-restore-w',
+      name: 'Fail Restore',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+      activate: false,
+    });
+    await CapgoWidgetKit.performTemplateAction({
+      activityId: 'fail-restore-w',
+      actionId: 'add-cup',
+      sourceId: 'add-cup',
+    });
+    failLateRmdir = true;
+    failLateRestore = true;
+    await expect(lateStore.delete('fail-restore-w')).rejects.toThrow('Permission denied');
+    const diskSaved = JSON.parse(lateMem.files.get('mapp/widgets/fail-restore-w/widget.json')!) as { state: { cups: number } };
+    expect(diskSaved.state.cups).toBe(3);
+
+    failLateRmdir = false;
+    failLateRestore = false;
+    const restartedLateStore = new CustomWidgetStore(lateFs, lateKit);
+    await restartedLateStore.syncAll();
+    expect(restartedLateStore.require('fail-restore-w').state.cups).toBe(3);
+    const nativeRecovered = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'fail-restore-w' })).activity;
+    expect(nativeRecovered?.status).toBe('active');
+    expect(nativeRecovered?.state.cups).toBe(3);
+  });
 });
