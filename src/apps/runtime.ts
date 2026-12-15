@@ -77,10 +77,24 @@ function runtime(manifest: Manifest): void {
 
   const mapp: Record<string, unknown> = {
     on: (name: string, fn: (data: unknown) => void) => {
-      if (!listeners.has(name)) listeners.set(name, new Set());
-      listeners.get(name)?.add(fn);
-      if (name === 'widget.action') host.postMessage({ __mapp: 'subscribe', name }, '*');
-      return () => listeners.get(name)?.delete(fn);
+      let set = listeners.get(name);
+      if (!set) {
+        set = new Set();
+        listeners.set(name, set);
+      }
+      const wasEmpty = set.size === 0;
+      set.add(fn);
+      if (name === 'widget.action' && wasEmpty) {
+        host.postMessage({ __mapp: 'subscribe', name }, '*');
+      }
+      return () => {
+        const current = listeners.get(name);
+        if (!current) return;
+        const removed = current.delete(fn);
+        if (removed && name === 'widget.action' && current.size === 0) {
+          host.postMessage({ __mapp: 'unsubscribe', name }, '*');
+        }
+      };
     },
     capabilities: manifest.map(([name]) => name),
   };

@@ -69,6 +69,18 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
 function newWidgetId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(5));
   return Array.from(bytes, (b) => b.toString(36).padStart(2, '0')).join('').slice(0, 8);
@@ -147,6 +159,7 @@ export type WidgetFsAdapter = Pick<typeof Filesystem, 'readdir' | 'readFile' | '
 export class CustomWidgetStore {
   private widgets: CustomWidgetMeta[] = [];
   private loaded = false;
+  private loading: Promise<CustomWidgetMeta[]> | null = null;
   private activeId: string | null = readLocalPref(ACTIVE_KEY);
   private syncedActiveId: string | null = null;
   private listeners = new Set<Listener>();
@@ -228,43 +241,49 @@ export class CustomWidgetStore {
     }
   }
 
-  async load(): Promise<CustomWidgetMeta[]> {
-    if (!this.loaded) {
-      const loaded: CustomWidgetMeta[] = [];
-      let fsOk = false;
-      try {
-        const res = await this.fs.readdir({ path: WIDGETS_ROOT, directory: Directory.Data });
-        fsOk = true;
-        for (const entry of res.files) {
-          if (entry.type !== 'directory') continue;
-          try {
-            const file = await this.fs.readFile({
-              path: widgetPath(entry.name),
-              directory: Directory.Data,
-              encoding: Encoding.UTF8,
-            });
-            const text = typeof file.data === 'string' ? file.data : await file.data.text();
-            if (text) loaded.push(JSON.parse(text) as CustomWidgetMeta);
-          } catch {
-            // Skip unreadable widget folder.
+  load(): Promise<CustomWidgetMeta[]> {
+    if (this.loaded) return Promise.resolve(this.list());
+    if (!this.loading) {
+      this.loading = (async () => {
+        const loaded: CustomWidgetMeta[] = [];
+        let fsOk = false;
+        try {
+          const res = await this.fs.readdir({ path: WIDGETS_ROOT, directory: Directory.Data });
+          fsOk = true;
+          for (const entry of res.files) {
+            if (entry.type !== 'directory') continue;
+            try {
+              const file = await this.fs.readFile({
+                path: widgetPath(entry.name),
+                directory: Directory.Data,
+                encoding: Encoding.UTF8,
+              });
+              const text = typeof file.data === 'string' ? file.data : await file.data.text();
+              if (text) loaded.push(JSON.parse(text) as CustomWidgetMeta);
+            } catch {
+              // Skip unreadable widget folder.
+            }
+          }
+        } catch (error) {
+          if (isFilesystemUnavailableError(error)) {
+            this.useFallbackStorage = true;
           }
         }
-      } catch (error) {
-        if (isFilesystemUnavailableError(error)) {
-          this.useFallbackStorage = true;
+        this.widgets = fsOk && !this.useFallbackStorage ? loaded : this.loadFallbackMap();
+        this.loaded = true;
+        if (this.activeId && !this.get(this.activeId)) {
+          this.activeId = this.list()[0]?.id ?? null;
+          writeLocalPref(ACTIVE_KEY, this.activeId);
+        } else if (!this.activeId && this.widgets.length) {
+          this.activeId = this.list()[0]?.id ?? null;
+          writeLocalPref(ACTIVE_KEY, this.activeId);
         }
-      }
-      this.widgets = fsOk && !this.useFallbackStorage ? loaded : this.loadFallbackMap();
-      this.loaded = true;
-      if (this.activeId && !this.get(this.activeId)) {
-        this.activeId = this.list()[0]?.id ?? null;
-        writeLocalPref(ACTIVE_KEY, this.activeId);
-      } else if (!this.activeId && this.widgets.length) {
-        this.activeId = this.list()[0]?.id ?? null;
-        writeLocalPref(ACTIVE_KEY, this.activeId);
-      }
+        return this.list();
+      })().finally(() => {
+        this.loading = null;
+      });
     }
-    return this.list();
+    return this.loading;
   }
 
   list(): CustomWidgetMeta[] {
@@ -324,7 +343,7 @@ export class CustomWidgetStore {
       const existing = await CapgoWidgetKit.getTemplateActivity({ activityId: widget.id }).catch(() => ({ activity: null }));
       if (existing.activity && existing.activity.status === 'active') {
         if (options?.createOnly) {
-          const defUnchanged = JSON.stringify(existing.activity.definition) === JSON.stringify(defWithMeta);
+          const defUnchanged = canonicalJson(existing.activity.definition) === canonicalJson(defWithMeta);
           const urlUnchanged = existing.activity.openUrl === openUrl;
           if (defUnchanged && urlUnchanged) {
             return existing.activity;
@@ -444,7 +463,7 @@ export class CustomWidgetStore {
       origin: input.origin ?? 'chat',
     };
     const previousId = this.activeId;
-    const shouldActivate = Boolean(input.activate || !previousId);
+    const shouldActivate = input.activate !== undefined ? input.activate : !previousId;
     const existingIdx = this.widgets.findIndex((w) => w.id === widget.id);
     if (existingIdx >= 0) this.widgets[existingIdx] = widget;
     else this.widgets.push(widget);
@@ -541,6 +560,11 @@ export class CustomWidgetStore {
     });
   }
 
+  /**
+   * Updates widget state locally and natively.
+   * When `merge` is true, reconciles native state before merging so recent Home Screen actions
+   * are retained; the merge itself is read-modify-write because CapgoWidgetKit exposes state replacement.
+   */
   async setState(id: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
     const safeId = assertSafeWidgetId(id);
     await this.load();
@@ -720,6 +744,7 @@ export class CustomWidgetStore {
   resetMemoryOnly(): void {
     this.widgets = [];
     this.loaded = false;
+    this.loading = null;
     this.activeId = readLocalPref(ACTIVE_KEY);
     this.syncedActiveId = null;
     this.useFallbackStorage = true;

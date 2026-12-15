@@ -66,6 +66,13 @@
                 android:resource="@xml/forgr_custom_widget_info" />
         </receiver>
 
+        <activity
+            android:name=".ForgrWidgetLinkActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

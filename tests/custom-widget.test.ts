@@ -23,10 +23,13 @@ const {
   MAX_WIDGET_HOTSPOTS,
   findRawSvgSecurityErrors,
   normalizeWidgetInput,
+  parseSvgViewBox,
   sanitizeSvgMarkup,
   svgToDataUri,
   validateWidgetDefinition,
 } = await import('../src/widget/validate');
+const { AppBridge } = await import('../src/apps/bridge');
+const { runtimeSource } = await import('../src/apps/runtime');
 const { widget: widgetCapGroup } = await import('../src/apps/capabilities/widget');
 const { runTool } = await import('../src/ai/tools');
 const { peekWidgetLaunch, acknowledgeWidgetLaunch } = await import('../src/widget/sync');
@@ -563,5 +566,170 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
     }), { cups: 0 });
     expect(overLimit.valid).toBe(false);
     expect(overLimit.errors.some((e) => e.includes(`at most ${MAX_WIDGET_HOTSPOTS}`))).toBe(true);
+  });
+
+  test('protects default widget from link runs, deduplicates load/syncAll, recovers after unlink, parses viewBox origin, and suspends bridge events on unsubscribe', async () => {
+    // 1) Restricted link create_widget must not override user's active Home Screen widget
+    const userWidget = await customWidgetStore.create({
+      id: 'user-active',
+      name: 'User Default',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+      activate: true,
+    });
+    expect(customWidgetStore.getActiveId()).toBe(userWidget.id);
+
+    const restrictedCtx = {
+      openApp: async () => undefined,
+      openWidget: async () => undefined,
+      settle: async () => undefined,
+      restricted: { createdIds: new Set<string>(), createdWidgetIds: new Set<string>() },
+    };
+    const linkCreated = JSON.parse(await runTool('create_widget', {
+      name: 'Shared Link Widget',
+      emoji: '🔗',
+      color: '#0a84ff',
+      description: 'From shared link.',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="16" y="60">{{state.v}}</text></svg>',
+      state_json: JSON.stringify({ v: 1 }),
+    }, restrictedCtx)) as { id: string };
+    expect(customWidgetStore.getActiveId()).toBe(userWidget.id);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: linkCreated.id })).activity?.definition.metadata?.isDefault).toBe(false);
+
+    // 2) Single-flight load() calls readdir only once for concurrent callers
+    let readdirCount = 0;
+    let releaseReaddir!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseReaddir = resolve; });
+    const concurrentStore = new CustomWidgetStore({
+      readdir: async () => {
+        readdirCount += 1;
+        await gate;
+        return { files: [{ name: 'disk-1', type: 'directory', size: 0, mtime: 0, uri: 'file://disk-1' }] };
+      },
+      readFile: async () => ({
+        data: JSON.stringify({
+          id: 'disk-1',
+          name: 'Disk Widget',
+          emoji: '💾',
+          color: '#0a84ff',
+          description: '',
+          size: 'small',
+          backgroundColor: '#1c1c1e',
+          definition: STARTER_WIDGETS[0].definition,
+          state: { cups: 2, goal: 8 },
+          timers: {},
+          revision: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        }),
+      }),
+      writeFile: async () => ({ uri: 'file://mock' }),
+      rmdir: async () => undefined,
+    });
+    const loadP1 = concurrentStore.load();
+    const loadP2 = concurrentStore.load();
+    releaseReaddir();
+    const [list1, list2] = await Promise.all([loadP1, loadP2]);
+    expect(readdirCount).toBe(1);
+    expect(list1.map((w) => w.id)).toEqual(['disk-1']);
+    expect(list2.map((w) => w.id)).toEqual(['disk-1']);
+
+    // 3) syncAll skips updating native activities whose definition only differs in key order
+    const beforeSyncRev = (await CapgoWidgetKit.getTemplateActivity({ activityId: userWidget.id })).activity!.revision;
+    const rawStore = JSON.parse(localStorage.getItem('capgo-widget-kit-preview-store-v2')!) as {
+      activities: Record<string, { definition: Record<string, unknown> }>;
+    };
+    const origDef = rawStore.activities[userWidget.id].definition;
+    const reversedDef: Record<string, unknown> = {};
+    for (const k of Object.keys(origDef).reverse()) {
+      reversedDef[k] = origDef[k];
+    }
+    rawStore.activities[userWidget.id].definition = reversedDef;
+    localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(rawStore));
+    await customWidgetStore.syncAll();
+    const afterSyncRev = (await CapgoWidgetKit.getTemplateActivity({ activityId: userWidget.id })).activity!.revision;
+    expect(afterSyncRev).toBe(beforeSyncRev);
+
+    // 4) Tool recovers cleanly after its default app-<id> widget is unlinked
+    const unlinkCtx = makeAppCtx('unlinkApp', 'Unlink Tool');
+    await cap('widget.set').run({
+      name: 'First',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><rect width="170" height="170"/></svg>',
+      state: {},
+    }, unlinkCtx);
+    await customWidgetStore.unlinkApp('unlinkApp');
+    expect(await cap('widget.get').run({}, unlinkCtx)).toBeNull();
+    const recreated = (await cap('widget.set').run({
+      name: 'Replacement',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><rect width="170" height="170"/></svg>',
+      state: {},
+    }, unlinkCtx)) as { id: string };
+    expect(recreated.id).toBe('app-unlinkApp-2');
+
+    // 5) parseSvgViewBox extracts nonzero minX/minY origin
+    expect(parseSvgViewBox('<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 170 170"/>', 360, 170)).toEqual({
+      minX: 100,
+      minY: 100,
+      width: 170,
+      height: 170,
+    });
+
+    // 6) AppBridge stops consuming pending widget events once unsubscribed
+    expect(runtimeSource()).toContain('unsubscribe');
+    await cap('widget.set').run({
+      name: 'Event Widget',
+      size: 'small',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 170 170"><text x="16" y="60">{{state.n}}</text></svg>',
+      hotspots: [{ id: 'tap', actionId: 'inc', x: 0, y: 0, width: 170, height: 170, label: 'Tap', role: 'button' }],
+      actions: [{ id: 'inc', patches: [{ op: 'increment', path: 'n', amount: 1 }] }],
+      state: { n: 0 },
+    }, unlinkCtx);
+
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+    const messageHandlers = new Set<(e: { source: unknown; data: unknown }) => void>();
+    (globalThis as unknown as { window: unknown }).window = {
+      addEventListener: (ev: string, fn: (e: { source: unknown; data: unknown }) => void) => {
+        if (ev === 'message') messageHandlers.add(fn);
+      },
+      removeEventListener: (ev: string, fn: (e: { source: unknown; data: unknown }) => void) => {
+        if (ev === 'message') messageHandlers.delete(fn);
+      },
+    };
+    const posted: Array<{ __mapp?: string; name?: string; payload?: unknown }> = [];
+    const fakeContentWindow = {
+      postMessage: (msg: { __mapp?: string; name?: string; payload?: unknown }) => { posted.push(msg); },
+    };
+    const fakeFrame = { contentWindow: fakeContentWindow } as unknown as HTMLIFrameElement;
+    const bridge = new AppBridge(fakeFrame, unlinkCtx.app, {
+      requestSecret: async () => ({ saved: false }),
+      goHome: () => undefined,
+      openEditor: () => undefined,
+      openSwitcher: () => undefined,
+    });
+    const sendToBridge = (data: unknown) => {
+      for (const fn of messageHandlers) fn({ source: fakeContentWindow, data });
+    };
+
+    try {
+      sendToBridge({ __mapp: 'subscribe', name: 'widget.action' });
+      sendToBridge({ __mapp: 'unsubscribe', name: 'widget.action' });
+      await CapgoWidgetKit.performTemplateAction({ activityId: recreated.id, actionId: 'inc', sourceId: 'tap' });
+      await bridge.flushWidgetEvents();
+      expect(posted.filter((m) => m.name === 'widget.action')).toHaveLength(0);
+      expect(await customWidgetStore.listPendingEvents([recreated.id])).toHaveLength(1);
+
+      sendToBridge({ __mapp: 'subscribe', name: 'widget.action' });
+      await bridge.flushWidgetEvents();
+      expect(posted.filter((m) => m.name === 'widget.action')).toHaveLength(1);
+      expect(await customWidgetStore.listPendingEvents([recreated.id])).toHaveLength(0);
+    } finally {
+      bridge.dispose();
+      if (prevWindow === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+      else (globalThis as unknown as { window?: unknown }).window = prevWindow;
+    }
   });
 });

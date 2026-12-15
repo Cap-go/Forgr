@@ -87,6 +87,12 @@ export class AppBridge {
       }
       return;
     }
+    if (msg.__mapp === 'unsubscribe') {
+      if (msg.name === 'widget.action') {
+        this.widgetSubscribed = false;
+      }
+      return;
+    }
     if (msg.__mapp === 'gesture') {
       if (msg.name === 'pinch-in') this.host.openSwitcher();
       return;
@@ -114,7 +120,7 @@ export class AppBridge {
     if (!owned.length) return;
     await customWidgetStore.reconcileFromNative();
     const pending = await customWidgetStore.listPendingEvents(owned.map((w) => w.id));
-    if (!pending.length || this.disposed) return;
+    if (!pending.length || this.disposed || !this.widgetSubscribed) return;
 
     const sorted = [...pending].sort((a, b) => a.createdAt - b.createdAt);
     const ackIds: string[] = [];
@@ -152,7 +158,7 @@ export class AppBridge {
 }
 
 type BridgeMessage = {
-  __mapp?: 'call' | 'log' | 'gesture' | 'event' | 'subscribe';
+  __mapp?: 'call' | 'log' | 'gesture' | 'event' | 'subscribe' | 'unsubscribe';
   id?: number;
   method?: string;
   args?: unknown;

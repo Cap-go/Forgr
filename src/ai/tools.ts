@@ -485,7 +485,7 @@ export async function runTool(
         definition,
         state,
         origin: ctx.restricted ? 'link' : 'chat',
-        activate: true,
+        activate: !ctx.restricted,
       });
       if (ctx.restricted) {
         ctx.restricted.createdWidgetIds ??= new Set<string>();

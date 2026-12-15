@@ -6,9 +6,9 @@ const LINK_HOSTS = new Set([LINK_HOST, 'www.forgr.ee', 'mapp-site.digitalshift-e
 
 export type LinkAction =
   | { action: 'build'; prompt: string; name?: string }
-  | { action: 'open'; app: string; widget?: string; widgetAction?: string; source?: string; payload?: Record<string, unknown> }
+  | { action: 'open'; app: string; widget?: string }
   | { action: 'edit'; app: string; prompt?: string }
-  | { action: 'widget'; id?: string; widgetAction?: string; source?: string; payload?: Record<string, unknown> }
+  | { action: 'widget'; id?: string }
   | { action: 'join'; code: string }
   | { action: 'home' };
 
@@ -17,19 +17,6 @@ const MAX_PROMPT = 4000;
 function clean(value: string | null, max = 200): string | undefined {
   const text = value?.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
   return text ? text.slice(0, max) : undefined;
-}
-
-function parseJsonObjectParam(value: string | null): Record<string, unknown> | undefined {
-  const raw = clean(value, MAX_PROMPT);
-  if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export function parseLink(url: string): LinkAction | null {
@@ -59,29 +46,17 @@ export function parseLink(url: string): LinkAction | null {
       const app = clean(q.get('app'));
       if (!app) return null;
       const widget = clean(q.get('widget'));
-      const widgetAction = clean(q.get('action'));
-      const source = clean(q.get('source'));
-      const payload = parseJsonObjectParam(q.get('payload'));
       return {
         action: 'open',
         app,
         ...(widget ? { widget } : {}),
-        ...(widgetAction ? { widgetAction } : {}),
-        ...(source ? { source } : {}),
-        ...(payload ? { payload } : {}),
       };
     }
     case 'widget': {
       const id = clean(q.get('id'));
-      const widgetAction = clean(q.get('action'));
-      const source = clean(q.get('source'));
-      const payload = parseJsonObjectParam(q.get('payload'));
       return {
         action: 'widget',
         ...(id ? { id } : {}),
-        ...(widgetAction ? { widgetAction } : {}),
-        ...(source ? { source } : {}),
-        ...(payload ? { payload } : {}),
       };
     }
     case 'edit': {

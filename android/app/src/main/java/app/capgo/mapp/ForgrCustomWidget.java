@@ -257,16 +257,22 @@ public class ForgrCustomWidget extends AppWidgetProvider {
         String sourceId = hotspot.optString("id", "");
         JSONObject payload = hotspot.optJSONObject("payload");
         if ("link".equals(hotspot.optString("role", ""))) {
-            StringBuilder url = new StringBuilder();
-            if (appId != null && !appId.isEmpty()) {
-                url.append("mapp://open?app=").append(Uri.encode(appId)).append("&widget=").append(Uri.encode(activityId));
-            } else {
-                url.append("mapp://widget?id=").append(Uri.encode(activityId));
+            Intent intent = new Intent(context, ForgrWidgetLinkActivity.class)
+                .putExtra(CapgoWidgetKitConstants.EXTRA_ACTIVITY_ID, activityId)
+                .putExtra(CapgoWidgetKitConstants.EXTRA_ACTION_ID, actionId)
+                .putExtra(ForgrWidgetLinkActivity.EXTRA_APP_ID, appId != null ? appId : "");
+            if (!sourceId.isEmpty()) {
+                intent.putExtra(CapgoWidgetKitConstants.EXTRA_SOURCE_ID, sourceId);
             }
-            if (!actionId.isEmpty()) url.append("&action=").append(Uri.encode(actionId));
-            if (!sourceId.isEmpty()) url.append("&source=").append(Uri.encode(sourceId));
-            if (payload != null) url.append("&payload=").append(Uri.encode(payload.toString()));
-            return launchUrlIntent(context, appWidgetId * 20 + slot, url.toString());
+            if (payload != null) {
+                intent.putExtra(CapgoWidgetKitConstants.EXTRA_PAYLOAD_JSON, payload.toString());
+            }
+            return PendingIntent.getActivity(
+                context,
+                appWidgetId * 20 + slot,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
         }
 
         Intent intent = new Intent(context, CapgoTemplateActionReceiver.class)

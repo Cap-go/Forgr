@@ -1,5 +1,4 @@
 import { App as CapApp } from '@capacitor/app';
-import type { JsonObject } from '@capgo/capacitor-widget-kit';
 import { NativeNavigation } from '@capgo/capacitor-native-navigation';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
@@ -496,20 +495,17 @@ export class Shell {
         return;
       case 'open':
       case 'edit': {
-        let actedWidgetId: string | undefined;
-        if (link.action === 'open' && link.widget && link.widgetAction) {
-          actedWidgetId = link.widget;
-          const payload = this.resolveHotspotPayload(link.widget, link.widgetAction, link.source, link.payload);
-          await customWidgetStore.performAction(link.widget, link.widgetAction, link.source, payload).catch(() => undefined);
-        }
         const wanted = link.app.toLowerCase();
         const app = appStore.list().find((a) => a.id === link.app || a.name.toLowerCase() === wanted);
         if (!app) {
           this.toast(`No tool called "${link.app}"`);
           return;
         }
+        if (link.action === 'open' && link.widget) {
+          await customWidgetStore.reconcileFromNative(link.widget).catch(() => undefined);
+        }
         this.dismissPresentedSheet();
-        if (actedWidgetId && this.currentAppId === app.id && this.bridge) {
+        if (link.action === 'open' && link.widget && this.currentAppId === app.id && this.bridge) {
           void this.bridge.flushWidgetEvents();
         } else {
           await this.openApp(app.id);
@@ -519,10 +515,7 @@ export class Shell {
         return;
       }
       case 'widget': {
-        if (link.id && link.widgetAction) {
-          const payload = this.resolveHotspotPayload(link.id, link.widgetAction, link.source, link.payload);
-          await customWidgetStore.performAction(link.id, link.widgetAction, link.source, payload).catch(() => undefined);
-        }
+        await customWidgetStore.reconcileFromNative(link.id).catch(() => undefined);
         this.dismissPresentedSheet();
         this.showWidget('custom', link.id);
         return;
@@ -541,22 +534,6 @@ export class Shell {
         return;
       }
     }
-  }
-
-  private resolveHotspotPayload(
-    widgetId: string,
-    actionId: string,
-    sourceId?: string,
-    explicitPayload?: Record<string, unknown>,
-  ): JsonObject | undefined {
-    if (explicitPayload) return explicitPayload as JsonObject;
-    const widget = customWidgetStore.get(widgetId);
-    if (!widget) return undefined;
-    const resolved = customWidgetStore.resolvePreview(widget);
-    const hotspots = resolved?.hotspots ?? widget.definition.layouts.homeScreen?.hotspots ?? [];
-    const match = (sourceId ? hotspots.find((spot) => spot.id === sourceId) : undefined)
-      ?? hotspots.find((spot) => spot.actionId === actionId && (!sourceId || spot.id === sourceId));
-    return match?.payload;
   }
 
   private async joinSpace(code: string): Promise<void> {
@@ -1079,7 +1056,7 @@ export class Shell {
         } : {}),
       });
       if (fromLink) {
-        this.messagesEl.append(h('div', { class: 'msg assistant note' }, 'Started from a link. This request can only create a new tool.'));
+        this.messagesEl.append(h('div', { class: 'msg assistant note' }, 'Started from a link. This request can only create a new tool or widget.'));
       }
     }
     const activity = new Activity();

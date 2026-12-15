@@ -375,8 +375,8 @@ struct ForgrCustomTimelineProvider: AppIntentTimelineProvider {
     }
 }
 
-private func svgCanvasSize(for layout: CapgoResolvedTemplateLayout) -> CGSize {
-    let fallback = CGSize(width: max(layout.width, 1), height: max(layout.height, 1))
+private func svgViewBox(for layout: CapgoResolvedTemplateLayout) -> CGRect {
+    let fallback = CGRect(x: 0, y: 0, width: max(layout.width, 1), height: max(layout.height, 1))
     let pattern = #"<svg\b[^>]*\bviewBox\s*=\s*(?:"([^"]+)"|'([^']+)')"#
     guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
           let match = regex.firstMatch(in: layout.svg, range: NSRange(layout.svg.startIndex..., in: layout.svg))
@@ -398,7 +398,7 @@ private func svgCanvasSize(for layout: CapgoResolvedTemplateLayout) -> CGSize {
     guard parts.count == 4, parts[2] > 0, parts[3] > 0 else {
         return fallback
     }
-    return CGSize(width: parts[2], height: parts[3])
+    return CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
 }
 
 @available(iOS 17.0, *)
@@ -408,14 +408,14 @@ struct ForgrCustomWidgetView: View {
     var body: some View {
         Group {
             if let layout = entry.layout {
-                let canvasSize = svgCanvasSize(for: layout)
+                let viewBox = svgViewBox(for: layout)
                 GeometryReader { proxy in
                     let factor = min(
-                        proxy.size.width / max(canvasSize.width, 1),
-                        proxy.size.height / max(canvasSize.height, 1)
+                        proxy.size.width / max(viewBox.width, 1),
+                        proxy.size.height / max(viewBox.height, 1)
                     )
-                    let renderedWidth = canvasSize.width * factor
-                    let renderedHeight = canvasSize.height * factor
+                    let renderedWidth = viewBox.width * factor
+                    let renderedHeight = viewBox.height * factor
                     let insetX = max(0, (proxy.size.width - renderedWidth) / 2)
                     let insetY = max(0, (proxy.size.height - renderedHeight) / 2)
 
@@ -426,10 +426,10 @@ struct ForgrCustomWidgetView: View {
                         .frame(width: proxy.size.width, height: proxy.size.height)
 
                         ForEach(layout.hotspots, id: \.id) { hotspot in
-                            let hw = max(1, renderedWidth * CGFloat(hotspot.width / Double(max(canvasSize.width, 1))))
-                            let hh = max(1, renderedHeight * CGFloat(hotspot.height / Double(max(canvasSize.height, 1))))
-                            let cx = insetX + renderedWidth * CGFloat((hotspot.x + hotspot.width / 2) / Double(max(canvasSize.width, 1)))
-                            let cy = insetY + renderedHeight * CGFloat((hotspot.y + hotspot.height / 2) / Double(max(canvasSize.height, 1)))
+                            let hw = max(1, renderedWidth * CGFloat(hotspot.width / Double(max(viewBox.width, 1))))
+                            let hh = max(1, renderedHeight * CGFloat(hotspot.height / Double(max(viewBox.height, 1))))
+                            let cx = insetX + renderedWidth * CGFloat(((hotspot.x - Double(viewBox.minX)) + hotspot.width / 2) / Double(max(viewBox.width, 1)))
+                            let cy = insetY + renderedHeight * CGFloat(((hotspot.y - Double(viewBox.minY)) + hotspot.height / 2) / Double(max(viewBox.height, 1)))
                             hotspotButton(hotspot, layout: layout)
                                 .frame(width: hw, height: hh)
                                 .position(x: cx, y: cy)

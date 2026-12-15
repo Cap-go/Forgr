@@ -3,7 +3,7 @@ import type { SvgTemplateHotspot } from '@capgo/capacitor-widget-kit';
 import type { MiniAppMeta } from '../apps/store';
 import { customWidgetStore, type CustomWidgetMeta } from '../widget/custom';
 import { STARTER_WIDGETS, type StarterWidgetTemplate } from '../widget/templates';
-import { svgToDataUri } from '../widget/validate';
+import { parseSvgViewBox, svgToDataUri } from '../widget/validate';
 import {
   buildWidgetState,
   columns,
@@ -39,6 +39,7 @@ export function buildWidgetSettings(options: {
     card.append(h('button', {
       class: 'w-open',
       type: 'button',
+      'data-focus-key': 'launcher-preview:open',
       'aria-label': 'Open Forgr',
       onclick: () => options.onConfig(config, 'On your Home Screen this opens Forgr'),
     }, h('strong', {}, 'Forgr'), h('span', {}, 'Open')));
@@ -52,6 +53,7 @@ export function buildWidgetSettings(options: {
       card.append(h('button', {
         class: 'w-btn',
         type: 'button',
+        'data-focus-key': `launcher-preview:${tool.id}`,
         'aria-label': `Open ${tool.name}`,
         onclick: () => options.onConfig(config, `On your Home Screen this opens ${tool.name}`),
       },
@@ -167,8 +169,9 @@ export function buildCustomWidgetsSheet(options: {
 
   if (selected) {
     const resolved = customWidgetStore.resolvePreview(selected);
-    const width = Math.max(resolved?.width ?? 170, 1);
-    const height = Math.max(resolved?.height ?? 170, 1);
+    const vb = parseSvgViewBox(resolved?.svg ?? '', resolved?.width ?? 170, resolved?.height ?? 170);
+    const width = vb.width;
+    const height = vb.height;
     const containerAspect = size === 'medium' ? 338 / 158 : 1;
     const fitRule = (width / height) >= containerAspect ? 'width:100%' : 'height:100%';
     const svgBox = h('div', { class: 'w-svg-box', style: `${fitRule};aspect-ratio:${width} / ${height}` });
@@ -183,8 +186,8 @@ export function buildCustomWidgetsSheet(options: {
       svgBox.append(h('p', { class: 'w-empty' }, 'Unable to render widget SVG'));
     }
     for (const hotspot of resolved?.hotspots ?? []) {
-      const left = `${(hotspot.x / width) * 100}%`;
-      const top = `${(hotspot.y / height) * 100}%`;
+      const left = `${((hotspot.x - vb.minX) / width) * 100}%`;
+      const top = `${((hotspot.y - vb.minY) / height) * 100}%`;
       const hw = `${(hotspot.width / width) * 100}%`;
       const hh = `${(hotspot.height / height) * 100}%`;
       svgBox.append(h('button', {

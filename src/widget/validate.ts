@@ -87,6 +87,28 @@ export function svgToDataUri(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(sanitizeSvgMarkup(svg))}`;
 }
 
+export interface SvgViewBox {
+  minX: number;
+  minY: number;
+  width: number;
+  height: number;
+}
+
+/** Parses `<svg viewBox="minX minY w h">` if present and valid, falling back to `0 0 fallbackWidth fallbackHeight`. */
+export function parseSvgViewBox(svg: string, fallbackWidth: number, fallbackHeight: number): SvgViewBox {
+  const safeW = Math.max(fallbackWidth, 1);
+  const safeH = Math.max(fallbackHeight, 1);
+  const fallback: SvgViewBox = { minX: 0, minY: 0, width: safeW, height: safeH };
+  const match = /<svg\b[^>]*\bviewBox\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(String(svg ?? ''));
+  const raw = match?.[1] ?? match?.[2];
+  if (!raw) return fallback;
+  const parts = raw.trim().split(/[\s,]+/).map(Number);
+  if (parts.length !== 4 || !parts.every(Number.isFinite) || parts[2] <= 0 || parts[3] <= 0) {
+    return fallback;
+  }
+  return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };
+}
+
 function positiveNumber(value: unknown, fallback: number): number {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value;
   return fallback;

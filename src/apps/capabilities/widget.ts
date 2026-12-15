@@ -22,10 +22,15 @@ export function resolveAppWidgetId(ctx: CapabilityContext, requestedId?: string)
   const base = assertSafeWidgetId(`app-${ctx.app.id}`);
   const trimmed = requestedId?.trim();
   if (!trimmed) {
-    if (customWidgetStore.get(base)) return base;
+    if (customWidgetStore.get(base)?.appId === ctx.app.id) return base;
     const linked = customWidgetStore.forApp(ctx.app.id);
     if (linked.length) return assertSafeWidgetId(linked[0].id);
-    return base;
+    if (!customWidgetStore.get(base)) return base;
+    for (let i = 2; i < 1000; i += 1) {
+      const candidate = assertSafeWidgetId(`${base}-${i}`);
+      if (!customWidgetStore.get(candidate)) return candidate;
+    }
+    throw new Error('Could not allocate an available widget id.');
   }
   if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
     throw new Error(`Invalid widget id "${trimmed}".`);

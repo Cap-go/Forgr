@@ -12,39 +12,23 @@ describe('parseLink', () => {
       action: 'open',
       app: 'Habits',
       widget: 'w1',
-      widgetAction: 'done',
-      source: 'btn',
     });
     expect(parseLink('mapp://open?app=Habits&widget=w1&action=done&source=btn&payload=%7B%22itemId%22%3A%22a%22%7D')).toEqual({
       action: 'open',
       app: 'Habits',
       widget: 'w1',
-      widgetAction: 'done',
-      source: 'btn',
-      payload: { itemId: 'a' },
     });
     expect(parseLink('mapp://widget?id=w1&action=add&source=plus')).toEqual({
       action: 'widget',
       id: 'w1',
-      widgetAction: 'add',
-      source: 'plus',
     });
     expect(parseLink('mapp://widget?id=w1&action=add&source=plus&payload=%7B%22step%22%3A2%7D')).toEqual({
       action: 'widget',
       id: 'w1',
-      widgetAction: 'add',
-      source: 'plus',
-      payload: { step: 2 },
     });
-    expect(parseLink('mapp://widget?id=w1&action=add&payload=%5B1%2C2%5D')).toEqual({
+    expect(parseLink('mapp://widget?id=w1')).toEqual({
       action: 'widget',
       id: 'w1',
-      widgetAction: 'add',
-    });
-    expect(parseLink('mapp://widget?id=w1&action=add&payload=not-json')).toEqual({
-      action: 'widget',
-      id: 'w1',
-      widgetAction: 'add',
     });
     expect(parseLink('mapp://widget')).toEqual({ action: 'widget' });
     expect(parseLink('mapp://edit?app=Habits&prompt=dark')).toEqual({ action: 'edit', app: 'Habits', prompt: 'dark' });
