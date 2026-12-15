@@ -5,6 +5,22 @@ import { LINK_SAFE_TOOLS } from '../links';
 import { looksLikeSecret, normalizeSecretName, SECRET_NAME, type SecretKind } from '../secrets';
 import { cloud, memberName } from '../cloud/client';
 import { listSkills, readSkill } from '../skills';
+import { customWidgetStore } from '../widget/custom';
+import {
+  findRawSvgSecurityErrors,
+  normalizeHexColor,
+  normalizeWidgetInput,
+  normalizeWidgetSize,
+  validateWidgetDefinition,
+  WIDGET_DIMENSIONS,
+} from '../widget/validate';
+import type {
+  SvgTemplateActionDefinition,
+  SvgTemplateFrame,
+  SvgTemplateHotspot,
+  SvgTemplateState,
+  SvgTemplateTimerDefinition,
+} from '@capgo/capacitor-widget-kit';
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
   type: 'object',
@@ -14,6 +30,7 @@ const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
 });
 
 const str = (description: string) => ({ type: 'string', description });
+const num = (description: string) => ({ type: 'number', description });
 
 const TOOLS = [
   {
@@ -147,6 +164,94 @@ const TOOLS = [
     description: 'Read one Capgo skill guide by name.',
     parameters: obj({ name: str('Skill name from list_skills') }, ['name']),
   },
+  {
+    type: 'function',
+    name: 'list_widgets',
+    description: 'List the user\'s custom interactive Home Screen widgets.',
+    parameters: obj({}),
+  },
+  {
+    type: 'function',
+    name: 'read_widget',
+    description: 'Read a custom Home Screen widget definition, SVG, actions, timers, and current state.',
+    parameters: obj({ id: str('Widget id') }, ['id']),
+  },
+  {
+    type: 'function',
+    name: 'create_widget',
+    description: 'Create an interactive Home Screen widget using SVG templates, hotspots, declarative actions, and timers.',
+    parameters: obj({
+      name: str('Short widget name, max 40 chars'),
+      emoji: str('One emoji representing the widget'),
+      color: str('Accent hex color like #0ea5e9'),
+      description: str('One sentence describing what the widget shows or does'),
+      size: { type: 'string', enum: ['small', 'medium', 'large'], description: 'small (170x170), medium (360x170), or large (360x380)' },
+      backgroundColor: str('Widget card background hex color like #0a1929'),
+      appId: str('Optional tool id from list_apps to link with this widget'),
+      svg: str('Complete SVG markup with {{state.*}} or {{timers.<id>.*}} placeholders (required unless frames_json is provided)'),
+      frames_json: str('Optional JSON array of named SVG frames ([{id, svg, hotspots?}])'),
+      frameIdPath: str('Optional state path selecting active frame, e.g. state.frame'),
+      defaultFrameId: str('Optional fallback frame id'),
+      hotspots: {
+        type: 'array',
+        description: 'Interactive tap zones in SVG viewBox coordinates',
+        items: obj({
+          id: str('Hotspot id'),
+          actionId: str('Action id or "open" for link role'),
+          x: num('X coordinate'),
+          y: num('Y coordinate'),
+          width: num('Width'),
+          height: num('Height'),
+          label: str('Accessible label'),
+          role: { type: 'string', enum: ['button', 'link'] },
+        }, ['id', 'actionId', 'x', 'y', 'width', 'height']),
+      },
+      actions_json: str('Optional JSON array of declarative actions ([{id, eventName?, label?, patches?, timerMutations?, frameMutations?, openUrl?}])'),
+      timers_json: str('Optional JSON array of timers ([{id, durationMs?, durationPath?, startAtPath?, autoStart?}])'),
+      state_json: str('JSON object string of initial state, e.g. {"cups":0,"goal":8}'),
+    }, ['name', 'emoji', 'color', 'description', 'size', 'state_json']),
+  },
+  {
+    type: 'function',
+    name: 'update_widget',
+    description: 'Update an existing custom Home Screen widget\'s layout, SVG, actions, timers, state, or metadata.',
+    parameters: obj({
+      id: str('Widget id'),
+      name: str('New widget name'),
+      emoji: str('New emoji'),
+      color: str('New hex color'),
+      description: str('New description'),
+      size: { type: 'string', enum: ['small', 'medium', 'large'] },
+      backgroundColor: str('New background hex color'),
+      appId: str('Tool id to link (empty string unlinks)'),
+      svg: str('Updated SVG markup'),
+      frames_json: str('Updated JSON array of named SVG frames'),
+      frameIdPath: str('Updated frameIdPath'),
+      defaultFrameId: str('Updated defaultFrameId'),
+      hotspots: {
+        type: 'array',
+        items: obj({
+          id: str('Hotspot id'),
+          actionId: str('Action id or "open"'),
+          x: num('X'),
+          y: num('Y'),
+          width: num('Width'),
+          height: num('Height'),
+          label: str('Accessible label'),
+          role: { type: 'string', enum: ['button', 'link'] },
+        }, ['id', 'actionId', 'x', 'y', 'width', 'height']),
+      },
+      actions_json: str('Updated JSON array of declarative actions'),
+      timers_json: str('Updated JSON array of timers'),
+      state_json: str('Updated JSON object string of widget state'),
+    }, ['id']),
+  },
+  {
+    type: 'function',
+    name: 'open_widget',
+    description: 'Open the live interactive preview for a custom widget so the user sees it.',
+    parameters: obj({ id: str('Widget id') }, ['id']),
+  },
 ];
 
 /** ChatGPT plan usage only accepts function tools grouped in a namespace. */
@@ -159,14 +264,16 @@ export const MAPP_TOOL_NAMESPACE = {
 
 export interface ToolContext {
   openApp(id: string): Promise<void>;
+  /** Opens a custom widget preview in the Widgets sheet. */
+  openWidget?(id: string, explicit?: boolean): Promise<void>;
   /** Waits briefly so a freshly loaded app can report errors. */
   settle(): Promise<void>;
   /**
    * Set for runs started by an outside link: only LINK_SAFE_TOOLS, and only on
-   * apps created in this run, so a crafted prompt cannot read other apps,
+   * apps/widgets created in this run, so a crafted prompt cannot read other apps,
    * cloud data or spaces.
    */
-  restricted?: { createdIds: Set<string> };
+  restricted?: { createdIds: Set<string>; createdWidgetIds?: Set<string> };
   /** Shows a secure entry card; resolves without the value. */
   requestSecret?(spec: { name: string; label: string; help: string; kind: SecretKind; username?: string; target: 'device' | 'cloud' }): Promise<{ saved: boolean }>;
   /** Shows a question card; resolves with the answer, or null when skipped. */
@@ -188,7 +295,12 @@ export async function runTool(
   const id = String(args.id ?? '');
   if (ctx.restricted) {
     if (!LINK_SAFE_TOOLS.has(name)) throw new Error(`${name} is not available for requests started from a link.`);
-    if (!['create_app', 'list_skills', 'read_skill', 'ask_user'].includes(name) && !ctx.restricted.createdIds.has(id)) {
+    const isWidgetTool = ['read_widget', 'update_widget', 'open_widget'].includes(name);
+    if (isWidgetTool) {
+      if (!ctx.restricted.createdWidgetIds?.has(id)) {
+        throw new Error('Requests started from a link can only change the widget they created.');
+      }
+    } else if (!['create_app', 'create_widget', 'list_skills', 'read_skill', 'ask_user'].includes(name) && !ctx.restricted.createdIds.has(id)) {
       throw new Error('Requests started from a link can only change the app they created.');
     }
   }
@@ -304,6 +416,184 @@ export async function runTool(
       return JSON.stringify(listSkills());
     case 'read_skill':
       return readSkill(String(args.name ?? ''));
+    case 'list_widgets': {
+      const widgets = await customWidgetStore.load();
+      return JSON.stringify(widgets.map((w) => ({
+        id: w.id,
+        name: w.name,
+        emoji: w.emoji,
+        size: w.size,
+        appId: w.appId ?? null,
+        description: w.description,
+        revision: w.revision,
+      })));
+    }
+    case 'read_widget': {
+      await customWidgetStore.load();
+      await customWidgetStore.reconcileFromNative(id);
+      const widget = customWidgetStore.require(id);
+      return JSON.stringify(widget);
+    }
+    case 'create_widget': {
+      const appId = typeof args.appId === 'string' && args.appId.trim() ? args.appId.trim() : undefined;
+      if (appId) {
+        if (ctx.restricted && !ctx.restricted.createdIds.has(appId)) {
+          throw new Error('Requests started from a link can only link to an app they created.');
+        }
+        await appStore.load();
+        appStore.require(appId);
+      }
+      const size = normalizeWidgetSize(args.size, 'medium');
+      const dims = WIDGET_DIMENSIONS[size];
+      const frames = parseJsonArg<SvgTemplateFrame[]>(args.frames_json ?? args.frames, 'frames_json');
+      const actions = parseJsonArg<SvgTemplateActionDefinition[]>(args.actions_json ?? args.actions, 'actions_json');
+      const timers = parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json');
+      const rawState = args.state_json !== undefined ? args.state_json : args.state;
+      const state = parseStateArg(rawState, true)!;
+      const rawErrors = findRawSvgSecurityErrors({
+        svg: args.svg,
+        frames,
+      });
+      if (rawErrors.length) throw new Error(rawErrors.join(' '));
+
+      const definition = normalizeWidgetInput({
+        id: typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined,
+        size,
+        width: dims.width,
+        height: dims.height,
+        svg: typeof args.svg === 'string' ? args.svg : undefined,
+        frames,
+        frameIdPath: typeof args.frameIdPath === 'string' ? args.frameIdPath : undefined,
+        defaultFrameId: typeof args.defaultFrameId === 'string' ? args.defaultFrameId : undefined,
+        hotspots: Array.isArray(args.hotspots) ? (args.hotspots as SvgTemplateHotspot[]) : undefined,
+        actions,
+        timers,
+      });
+      const check = validateWidgetDefinition(definition, state);
+      if (!check.valid) throw new Error(check.errors.join(' '));
+
+      const created = await customWidgetStore.create({
+        name: String(args.name ?? ''),
+        emoji: String(args.emoji ?? '🧩'),
+        color: normalizeHexColor(args.color, '#0a84ff'),
+        description: String(args.description ?? ''),
+        size,
+        appId,
+        backgroundColor: normalizeHexColor(args.backgroundColor, '#1c1c1e'),
+        definition,
+        state,
+        origin: ctx.restricted ? 'link' : 'chat',
+        activate: !ctx.restricted,
+      });
+      if (ctx.restricted) {
+        ctx.restricted.createdWidgetIds ??= new Set<string>();
+        ctx.restricted.createdWidgetIds.add(created.id);
+      }
+      await ctx.openWidget?.(created.id, false);
+      return JSON.stringify({
+        ok: true,
+        id: created.id,
+        revision: created.revision,
+        warnings: check.warnings.length ? check.warnings : 'none',
+      });
+    }
+    case 'update_widget': {
+      await customWidgetStore.load();
+      customWidgetStore.require(id);
+      const hasExplicitState = args.state_json !== undefined || args.state !== undefined;
+      const rawState = args.state_json !== undefined ? args.state_json : args.state;
+      const explicitState = hasExplicitState ? parseStateArg(rawState, false) : undefined;
+      if (hasExplicitState && explicitState === undefined) {
+        throw new Error('state_json must be a JSON object.');
+      }
+      const hasExplicitAppId = 'appId' in args && typeof args.appId === 'string';
+      let validatedTargetAppId: string | undefined;
+      if (hasExplicitAppId) {
+        const trimmed = String(args.appId).trim();
+        if (trimmed) {
+          if (ctx.restricted && !ctx.restricted.createdIds.has(trimmed)) {
+            throw new Error('Requests started from a link can only link to an app they created.');
+          }
+          await appStore.load();
+          appStore.require(trimmed);
+          validatedTargetAppId = trimmed;
+        }
+      }
+      const hasExplicitFrames = args.frames_json !== undefined || args.frames !== undefined;
+      const explicitFrames = hasExplicitFrames
+        ? parseJsonArg<SvgTemplateFrame[]>(args.frames_json ?? args.frames, 'frames_json')
+        : undefined;
+      const explicitActions = args.actions_json !== undefined || args.actions !== undefined
+        ? parseJsonArg<SvgTemplateActionDefinition[]>(args.actions_json ?? args.actions, 'actions_json')
+        : undefined;
+      const explicitTimers = args.timers_json !== undefined || args.timers !== undefined
+        ? parseJsonArg<SvgTemplateTimerDefinition[]>(args.timers_json ?? args.timers, 'timers_json')
+        : undefined;
+
+      const rawErrors = findRawSvgSecurityErrors({
+        svg: args.svg,
+        frames: explicitFrames,
+      });
+      if (rawErrors.length) throw new Error(rawErrors.join(' '));
+
+      let checkWarnings: string[] = [];
+      const updated = await customWidgetStore.updateWith(id, (existing) => {
+        const nextAppId = hasExplicitAppId ? validatedTargetAppId : existing.appId;
+        const nextSize = normalizeWidgetSize(args.size, existing.size);
+        const dims = WIDGET_DIMENSIONS[nextSize];
+        const frames = hasExplicitFrames ? explicitFrames : existing.definition.layouts.homeScreen?.frames;
+        const actions = explicitActions !== undefined ? explicitActions : existing.definition.actions;
+        const timers = explicitTimers !== undefined ? explicitTimers : existing.definition.timers;
+        const validationState = explicitState ?? existing.state;
+
+        const hasArtworkUpdate = typeof args.svg === 'string' || hasExplicitFrames;
+        const sizeChanged = args.size !== undefined && nextSize !== existing.size;
+        const prevWidth = existing.definition.layouts.homeScreen?.width;
+        const prevHeight = existing.definition.layouts.homeScreen?.height;
+        const definition = normalizeWidgetInput({
+          id: existing.definition.id,
+          version: existing.definition.version,
+          size: nextSize,
+          width: sizeChanged && (hasArtworkUpdate || !prevWidth) ? dims.width : (prevWidth ?? dims.width),
+          height: sizeChanged && (hasArtworkUpdate || !prevHeight) ? dims.height : (prevHeight ?? dims.height),
+          svg: typeof args.svg === 'string' ? args.svg : existing.definition.layouts.homeScreen?.svg,
+          frames,
+          frameIdPath: typeof args.frameIdPath === 'string' ? args.frameIdPath : existing.definition.layouts.homeScreen?.frameIdPath,
+          defaultFrameId: typeof args.defaultFrameId === 'string' ? args.defaultFrameId : existing.definition.layouts.homeScreen?.defaultFrameId,
+          hotspots: Array.isArray(args.hotspots) ? (args.hotspots as SvgTemplateHotspot[]) : existing.definition.layouts.homeScreen?.hotspots,
+          actions,
+          timers,
+        });
+        const check = validateWidgetDefinition(definition, validationState);
+        if (!check.valid) throw new Error(check.errors.join(' '));
+        checkWarnings = check.warnings;
+
+        return {
+          ...(typeof args.name === 'string' ? { name: args.name } : {}),
+          ...(typeof args.emoji === 'string' ? { emoji: args.emoji } : {}),
+          ...(typeof args.color === 'string' ? { color: args.color } : {}),
+          ...(typeof args.description === 'string' ? { description: args.description } : {}),
+          size: nextSize,
+          appId: nextAppId,
+          ...(typeof args.backgroundColor === 'string' ? { backgroundColor: args.backgroundColor } : {}),
+          definition,
+          ...(explicitState !== undefined ? { state: explicitState } : {}),
+        };
+      }, { reconcileBeforeRead: !hasExplicitState });
+      await ctx.openWidget?.(updated.id, false);
+      return JSON.stringify({
+        ok: true,
+        id: updated.id,
+        revision: updated.revision,
+        warnings: checkWarnings.length ? checkWarnings : 'none',
+      });
+    }
+    case 'open_widget': {
+      await customWidgetStore.load();
+      customWidgetStore.require(id);
+      await ctx.openWidget?.(id, true);
+      return JSON.stringify({ ok: true, id });
+    }
     default:
       throw new Error(`Unknown tool ${name}`);
   }
@@ -313,6 +603,37 @@ function requireHtml(value: unknown): string {
   const html = String(value ?? '');
   if (html.trim().length < 20) throw new Error('html is empty. Send the complete HTML document.');
   return html;
+}
+
+function parseJsonArg<T>(value: unknown, field: string): T | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string') return value as T;
+  try {
+    return JSON.parse(value) as T;
+  } catch (error) {
+    throw new Error(`${field} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function parseStateArg(value: unknown, defaultEmpty: boolean): SvgTemplateState | undefined {
+  if (value === undefined) {
+    return defaultEmpty ? {} : undefined;
+  }
+  if (value === null || (typeof value === 'string' && value.trim() === '')) {
+    throw new Error('state_json must be a JSON object.');
+  }
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value) as unknown;
+    } catch (error) {
+      throw new Error(`state_json is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('state_json must be a JSON object.');
+  }
+  return parsed as SvgTemplateState;
 }
 
 /** Logs are cleared whenever an app (re)loads, so these are fresh. */

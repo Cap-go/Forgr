@@ -132,6 +132,14 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   display: flex; align-items: center; justify-content: space-between;
   min-height: 52px; margin: 4px 0 20px;
 }
+.home-actions { display: flex; align-items: center; gap: 6px; }
+.header-icon-btn {
+  width: 44px; height: 44px; padding: 4px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--fill); background-clip: content-box;
+  color: var(--secondary);
+}
+.header-icon-btn .icon { width: 19px; height: 19px; }
 .large-title { margin: 0; font-size: calc(34rem / 17); line-height: 1.2; font-weight: 700; letter-spacing: -0.025em; }
 
 .avatar {
@@ -170,6 +178,43 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .label { font-size: 12px; line-height: 1.2; max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: 0; }
 
 .home-note { margin: 32px 12px 0; text-align: center; }
+
+.home-widgets { margin-top: 28px; }
+.home-widgets-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 10px;
+}
+.home-widgets-head .section-label { margin: 0 2px; }
+.home-widgets-all {
+  min-height: 44px; padding: 0 6px; margin: -10px -6px -10px 0;
+  color: var(--secondary); font-size: calc(13rem / 17); font-weight: 600;
+}
+.home-widgets-strip {
+  display: flex; gap: 12px; overflow-x: auto; padding: 2px 0 6px;
+  scrollbar-width: none;
+}
+.home-widgets-strip::-webkit-scrollbar { display: none; }
+.home-widget-card {
+  flex: none; display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  text-align: left;
+  transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+.home-widget-card:active { transform: scale(0.96); opacity: 0.85; }
+.home-widget-thumb {
+  height: 86px; min-width: 86px; max-width: 184px;
+  border-radius: 18px; overflow: hidden;
+  display: grid; place-items: center;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  border: 0.5px solid var(--separator);
+}
+.home-widget-img { height: 100%; width: auto; display: block; object-fit: contain; pointer-events: none; }
+.home-widget-emoji { font-size: 28px; padding: 0 24px; }
+.home-widget-meta { display: flex; align-items: center; gap: 5px; max-width: 176px; padding: 0 2px; }
+.home-widget-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.home-widget-name {
+  font-size: calc(12rem / 17); font-weight: 500; color: var(--label);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 .composer-bar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 3;
@@ -801,6 +846,43 @@ h5.md-h, h6.md-h { font-size: calc(15rem / 17); color: var(--secondary); }
 .segment button.on { background: var(--sheet-row); color: var(--label); }
 .row-icon.on { color: var(--label); }
 .widget-settings .section-label { margin-top: 18px; }
+.widget-tabs { margin: 0 0 12px; }
+.widget-card.custom-widget-card {
+  display: flex; align-items: center; justify-content: center;
+  padding: 0; overflow: hidden;
+}
+.w-svg-box {
+  position: relative; max-width: 100%; max-height: 100%;
+  display: grid; place-items: center;
+}
+.w-svg-img { width: 100%; height: 100%; display: block; pointer-events: none; user-select: none; }
+.w-hotspot {
+  position: absolute; border-radius: 8px;
+  background: transparent;
+  transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.w-hotspot:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+  box-shadow: 0 0 0 4px rgba(0, 0, 0, 0.72), inset 0 0 0 1px rgba(0, 0, 0, 0.55);
+  background: rgba(255, 255, 255, 0.14);
+}
+.w-hotspot:active { background: rgba(255, 255, 255, 0.18); transform: scale(0.97); }
+.w-action-status {
+  margin: 10px 0 0; font-size: calc(12rem / 17); font-weight: 500;
+  color: rgba(235, 235, 245, 0.78); text-align: center;
+}
+.w-pill {
+  padding: 4px 10px; border-radius: 12px;
+  background: var(--fill); color: var(--label);
+  font-size: calc(13rem / 17); font-weight: 600; flex: none;
+}
+.widget-card-chip {
+  width: 56px; height: 48px; border-radius: 12px; overflow: hidden;
+  display: grid; place-items: center; flex: none;
+  border: 0.5px solid var(--separator);
+}
+.widget-card-chip img { width: 100%; height: 100%; object-fit: contain; display: block; }
 
 /* onboarding: tiny tools and learning slides */
 .art-tools .mock-row { animation: rise 0.35s var(--ease) backwards; }
@@ -825,14 +907,14 @@ h5.md-h, h6.md-h { font-size: calc(15rem / 17); color: var(--secondary); }
 /* ------------------------------------------------------------- press feedback */
 
 /* Feedback lands with the finger (the action still runs on click). */
-.send, .retry, .card-primary, .card-send, .card-option, .app-card-open, .avatar, .bubble, .capgo-pill, .switch-btn, .btn {
+.send, .retry, .card-primary, .card-send, .card-option, .app-card-open, .avatar, .header-icon-btn, .bubble, .capgo-pill, .switch-btn, .btn {
   transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 .send:active, .retry:active, .card-primary:active, .card-send:active, .card-option:active,
-.app-card-open:active, .avatar:active, .bubble:active, .capgo-pill:active, .switch-btn:active, .btn:active {
+.app-card-open:active, .avatar:active, .header-icon-btn:active, .bubble:active, .capgo-pill:active, .switch-btn:active, .btn:active {
   transform: scale(0.96);
 }
-.card-link:active, .app-card-undo:active, .segment button:active, .md-link:active, .activity-summary:active, .w-btn:active {
+.card-link:active, .app-card-undo:active, .segment button:active, .md-link:active, .activity-summary:active, .w-btn:active, .home-widgets-all:active {
   opacity: 0.5;
 }
 .card-primary[disabled]:active, .btn[disabled]:active { transform: none; }
@@ -845,8 +927,8 @@ h5.md-h, h6.md-h { font-size: calc(15rem / 17); color: var(--secondary); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .app-icon:active, .send:active, .retry:active, .card-primary:active, .card-send:active, .card-option:active,
-  .app-card-open:active, .avatar:active, .bubble:active, .capgo-pill:active, .switch-btn:active, .btn:active { transform: none; }
+  .app-icon:active, .home-widget-card:active, .send:active, .retry:active, .card-primary:active, .card-send:active, .card-option:active,
+  .app-card-open:active, .avatar:active, .header-icon-btn:active, .bubble:active, .capgo-pill:active, .switch-btn:active, .btn:active, .w-hotspot:active { transform: none; }
   .messages > .restored { animation: none !important; }
 }
 

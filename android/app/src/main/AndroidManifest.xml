@@ -53,6 +53,26 @@
                 android:resource="@xml/forgr_tools_widget_info" />
         </receiver>
 
+        <receiver
+            android:name=".ForgrCustomWidget"
+            android:exported="true"
+            android:label="@string/custom_widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="app.capgo.widgetkit.ACTION_TEMPLATE_STORE_CHANGED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/forgr_custom_widget_info" />
+        </receiver>
+
+        <activity
+            android:name=".ForgrWidgetLinkActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

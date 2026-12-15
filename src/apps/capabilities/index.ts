@@ -33,6 +33,7 @@ import { storage } from './storage';
 import { tts } from './tts';
 import type { Capability, CapabilityGroup } from './types';
 import { volumeButtons } from './volumeButtons';
+import { widget } from './widget';
 
 export type { Capability, CapabilityContext, CapabilityGroup } from './types';
 
@@ -74,6 +75,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
   cloudGroup,
   spacesGroup,
   functionsGroup,
+  widget,
 ];
 
 const byName = new Map<string, Capability>(

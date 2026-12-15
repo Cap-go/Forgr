@@ -45,7 +45,11 @@ if (demo) {
       }
     }
     if (demoMode === 'widget') {
-      const { appStore } = await import('./apps/store');
+      const [{ appStore }, { customWidgetStore }, { STARTER_WIDGETS }] = await Promise.all([
+        import('./apps/store'),
+        import('./widget/custom'),
+        import('./widget/templates'),
+      ]);
       const html = '<!doctype html><title>Forgr</title>';
       for (const tool of [
         { name: 'Plants', emoji: '🌱', color: '#30d158' },
@@ -56,7 +60,25 @@ if (demo) {
       ]) {
         if (!appStore.list().some((app) => app.name === tool.name)) await appStore.create({ ...tool, html });
       }
-      shell.showWidget();
+      if (!customWidgetStore.list().length) {
+        for (const tpl of STARTER_WIDGETS.slice(0, 2)) {
+          await customWidgetStore.create({
+            name: tpl.name,
+            emoji: tpl.emoji,
+            color: tpl.color,
+            description: tpl.description,
+            size: tpl.size,
+            backgroundColor: tpl.backgroundColor,
+            definition: tpl.definition,
+            state: tpl.state,
+            origin: 'template',
+          });
+        }
+        const water = customWidgetStore.list().find((w) => w.name === 'Water Tracker');
+        if (water) await customWidgetStore.setActive(water.id);
+      }
+      const tab = new URLSearchParams(location.search).get('tab') === 'launcher' ? 'launcher' : 'custom';
+      shell.showWidget(tab);
     }
     (window as unknown as { __shell: Shell }).__shell = shell;
   });

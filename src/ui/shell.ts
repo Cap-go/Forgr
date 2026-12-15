@@ -33,17 +33,19 @@ import { parseLink, type LinkAction } from '../links';
 import { showOnboarding } from './onboarding';
 import { h, icon } from './dom';
 import { DEVICE, SECURE_STORE } from '../platform';
+import { customWidgetStore, type CustomWidgetMeta } from '../widget/custom';
 import { loadWidgetConfig, saveWidgetConfig, type WidgetSize } from '../widget/layout';
 import { acknowledgeWidgetLaunch, peekWidgetLaunch, syncWidget } from '../widget/sync';
-import { buildWidgetSettings } from './widget-sheet';
+import { svgToDataUri, widgetHotspotSignature } from '../widget/validate';
+import { buildCustomWidgetsSheet, buildWidgetSettings, buildWidgetsTabs } from './widget-sheet';
 import { nativeNavigationState, supportsNativeSidebar } from './native-navigation-state';
 
 const HOME_CHAT = 'home';
 
 const SUGGESTIONS = [
+  'A water tracker widget for my Home Screen',
   'A grocery list I can share with my partner',
   'A workout log with charts of my progress',
-  'A plant watering reminder',
   'Explain compound interest with sliders I can play with',
 ];
 
@@ -76,6 +78,7 @@ export class Shell {
   private sheet = h('cap-sheet-content', { class: 'chat-sheet' });
   private bubble = h('button', { class: 'bubble hidden', 'aria-label': 'Open Forgr chat' }, icon('sparkles'));
   private modalLayer = h('div', { class: 'modal-layer hidden' });
+  private modalCleanup: (() => void) | null = null;
   private toastEl = h('div', { class: 'toast off', role: 'status', 'aria-live': 'polite' });
   private pendingPresent = 0;
   private composerObserver = new ResizeObserver(([entry]) => {
@@ -85,6 +88,7 @@ export class Shell {
   private toastTimer = 0;
 
   private currentAppId: string | null = null;
+  private editingWidgetId: string | null = null;
   private editing = false;
   private conversation: Conversation = { key: HOME_CHAT, messages: [] };
   private running: AbortController | null = null;
@@ -171,13 +175,14 @@ export class Shell {
       else if (dir === 'out') this.closeSwitcher();
     });
 
-    await Promise.all([session.restore(), appStore.load()]);
+    await Promise.all([session.restore(), appStore.load(), customWidgetStore.load()]);
     await this.seed();
     appStore.onChange(() => {
       this.renderHome();
       if (!this.switcher.classList.contains('hidden')) this.renderSwitcher();
       void syncWidget(appStore.list());
     });
+    customWidgetStore.onChange(() => this.renderHome());
     session.onChange(() => this.renderHome());
     this.renderHome();
     // The "New app" chat starts with its suggestions, even before any conversation exists.
@@ -189,7 +194,9 @@ export class Shell {
       if (active) void this.openFromWidget();
     });
     void syncWidget(appStore.list());
-    void this.openFromWidget();
+    void this.openFromWidget().finally(() => {
+      void customWidgetStore.syncAll();
+    });
 
     if (Capacitor.isNativePlatform()) {
       // The widget intent fires this when Forgr is already on screen. Resume does not.
@@ -239,8 +246,15 @@ export class Shell {
     this.syncNativeNavigation();
     const apps = appStore.list();
     const email = session.credentials?.email;
+    const widgetsBtn = h('button', {
+      type: 'button',
+      class: 'header-icon-btn',
+      'aria-label': 'Widgets',
+      onclick: () => this.showWidget('custom'),
+    }, icon('widget'));
     const avatar = h('button', { class: 'avatar', 'aria-label': 'Account and settings', onclick: () => this.showSettings() },
       email ? email[0].toUpperCase() : icon('person'));
+    const headerActions = h('div', { class: 'home-actions' }, widgetsBtn, avatar);
 
     const grid = h('div', { class: 'grid' });
     for (const app of apps) grid.append(this.appIcon(app));
@@ -248,11 +262,23 @@ export class Shell {
       h('span', { class: 'tile' }, icon('plus')),
       h('span', { class: 'label' }, 'New Tool')));
 
+    const widgets = customWidgetStore.list();
+    const activeWidgetId = customWidgetStore.getActiveId();
+    const widgetsSection = widgets.length
+      ? h('section', { class: 'home-widgets', 'aria-label': 'Custom widgets' },
+          h('div', { class: 'home-widgets-head' },
+            h('span', { class: 'section-label' }, 'Widgets'),
+            h('button', { type: 'button', class: 'home-widgets-all', onclick: () => this.showWidget('custom') }, 'Manage')),
+          h('div', { class: 'home-widgets-strip' },
+            ...widgets.map((widget) => this.homeWidgetCard(widget, widget.id === activeWidgetId))))
+      : null;
+
     this.home.replaceChildren(
       h('header', { class: 'home-header' },
         h('h1', { class: 'large-title' }, 'Forgr'),
-        avatar),
+        headerActions),
       grid,
+      widgetsSection ?? '',
       apps.length < 4
         ? h('p', { class: 'footnote home-note' }, apps.length
           ? this.nativeNavigationReady && this.nativeSidebarExpanded ? 'Switch tools with the native sidebar. Hold a tool for options.'
@@ -261,11 +287,29 @@ export class Shell {
         : '',
       h('div', { class: 'composer-bar' },
         h('button', { class: 'composer-pill', onclick: () => this.openChat(null) },
-          icon('sparkles'), h('span', {}, 'Describe a new tool'))),
+          icon('sparkles'), h('span', {}, 'Describe a new tool or widget'))),
     );
     this.composerObserver.disconnect();
     const composer = this.home.querySelector('.composer-bar');
     if (composer) this.composerObserver.observe(composer);
+  }
+
+  private homeWidgetCard(widget: CustomWidgetMeta, active: boolean): HTMLElement {
+    const resolved = customWidgetStore.resolvePreview(widget);
+    const thumb = h('div', { class: 'home-widget-thumb', style: `background:${widget.backgroundColor}` },
+      resolved?.svg
+        ? h('img', { class: 'home-widget-img', src: svgToDataUri(resolved.svg), alt: '', draggable: false })
+        : h('span', { class: 'home-widget-emoji' }, widget.emoji));
+    return h('button', {
+      type: 'button',
+      class: `home-widget-card${active ? ' active' : ''}`,
+      'aria-label': `${widget.name} widget`,
+      onclick: () => this.showWidget('custom', widget.id),
+    },
+    thumb,
+    h('span', { class: 'home-widget-meta' },
+      active ? h('span', { class: 'home-widget-dot', 'aria-hidden': 'true' }) : null,
+      h('span', { class: 'home-widget-name' }, widget.name)));
   }
 
   private appIcon(app: MiniAppMeta): HTMLElement {
@@ -297,6 +341,7 @@ export class Shell {
   }
 
   private showAppActions(app: MiniAppMeta): void {
+    const linkedWidget = customWidgetStore.forApp(app.id)[0];
     this.showModal((close) => [
       h('div', { class: 'group' },
         h('div', { class: 'action-head' },
@@ -304,6 +349,14 @@ export class Shell {
           h('div', { class: 'action-text' }, h('strong', {}, app.name), h('span', { class: 'footnote' }, app.description || 'Your app'))),
         h('button', { class: 'row', onclick: () => { close(); void this.openApp(app.id); } }, h('span', { class: 'row-title' }, 'Open'), icon('chevron', 'icon row-icon')),
         h('button', { class: 'row', onclick: () => { close(); void this.openApp(app.id).then(() => this.openChat(app.id)); } }, h('span', { class: 'row-title' }, 'Edit with AI'), icon('pencil', 'icon row-icon')),
+        h('button', { class: 'row', onclick: () => {
+          close();
+          if (linkedWidget) {
+            this.showWidget('custom', linkedWidget.id);
+          } else {
+            void this.openApp(app.id).then(() => this.openChat(app.id, 'Design an interactive Home Screen widget for this tool that syncs with its data.'));
+          }
+        } }, h('span', { class: 'row-title' }, linkedWidget ? 'View Custom Widget' : 'Create Custom Widget'), icon('widget', 'icon row-icon')),
         h('button', { class: 'row danger', onclick: () => { close(); this.confirmDelete(app); } }, h('span', { class: 'row-title' }, 'Delete Tool'), icon('trash', 'icon row-icon'))),
       h('div', { class: 'group' }, h('button', { class: 'row center strong', onclick: close }, 'Cancel')),
     ], 'action');
@@ -316,6 +369,12 @@ export class Shell {
           h('strong', {}, `Delete ${app.name}?`),
           h('span', { class: 'footnote' }, `The tool and its data are removed from this ${DEVICE}. This cannot be undone.`)),
         h('button', { class: 'row center danger', onclick: async () => {
+          try {
+            await customWidgetStore.unlinkApp(app.id);
+          } catch (error) {
+            this.toast(error instanceof Error ? error.message : 'Could not unlink widget');
+            return;
+          }
           close();
           if (this.currentAppId === app.id) this.goHome();
           await appStore.delete(app.id);
@@ -336,6 +395,7 @@ export class Shell {
       await appStore.writeChat(HOME_CHAT, []);
     }
     this.currentAppId = id;
+    this.editingWidgetId = null;
     // Each app keeps its own conversation in its folder: show it when the app opens.
     if (!this.running && this.conversation.key !== id) await this.loadConversation(id);
     this.mountFrame(app, await appStore.readHtml(id));
@@ -398,6 +458,7 @@ export class Shell {
     this.frame?.remove();
     this.frame = null;
     this.currentAppId = null;
+    this.editingWidgetId = null;
     this.editing = false;
     this.stage.classList.add('hidden');
     this.home.classList.remove('hidden');
@@ -444,13 +505,38 @@ export class Shell {
         const wanted = link.app.toLowerCase();
         const app = appStore.list().find((a) => a.id === link.app || a.name.toLowerCase() === wanted);
         if (!app) {
+          if (link.action === 'open' && link.widget) {
+            await customWidgetStore.reconcileFromNative(link.widget).catch(() => undefined);
+            if (customWidgetStore.get(link.widget)) {
+              this.dismissPresentedSheet();
+              this.showWidget('custom', link.widget);
+              return;
+            }
+          }
           this.toast(`No tool called "${link.app}"`);
           return;
         }
+        if (link.action === 'open' && link.widget) {
+          await customWidgetStore.reconcileFromNative(link.widget).catch(() => undefined);
+        }
         this.dismissPresentedSheet();
-        await this.openApp(app.id);
+        if (link.action === 'open' && link.widget && this.currentAppId === app.id && this.bridge) {
+          void this.bridge.flushWidgetEvents();
+        } else {
+          await this.openApp(app.id);
+        }
         // Edits from a link are only prefilled: the user reviews and sends.
         if (link.action === 'edit') this.openChat(app.id, link.prompt);
+        return;
+      }
+      case 'widget': {
+        await customWidgetStore.reconcileFromNative(link.id).catch(() => undefined);
+        if (link.id && !customWidgetStore.get(link.id)) {
+          this.toast('Widget not found');
+          return;
+        }
+        this.dismissPresentedSheet();
+        this.showWidget('custom', link.id);
         return;
       }
       case 'build': {
@@ -620,16 +706,18 @@ export class Shell {
     });
   }
 
-  openChat(appId: string | null, prompt?: string): void {
+  openChat(appId: string | null, prompt?: string, widgetId: string | null = null): void {
     if (appId && appId !== this.currentAppId) return;
     this.editing = appId !== null;
+    this.editingWidgetId = appId ? null : widgetId;
     const key = appId ?? HOME_CHAT;
     if (this.conversation.key !== key && !this.running) void this.loadConversation(key);
+    else if (!this.conversation.messages.length && !this.running) this.renderMessages();
     this.sheet.classList.toggle('full', !appId);
     this.sheetOpen = true;
     this.syncChatSheet();
     this.updateChrome();
-    if (prompt) {
+    if (prompt !== undefined) {
       this.input.value = prompt;
       this.autosize();
     }
@@ -718,8 +806,9 @@ export class Shell {
 
   private updateChrome(): void {
     this.syncNativeNavigation();
-    const app = this.currentAppId ? appStore.get(this.currentAppId) : undefined;
-    this.sheetTitle.replaceChildren(app ? app.name : 'New Tool');
+    const widget = this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+    const app = !widget && this.currentAppId ? appStore.get(this.currentAppId) : undefined;
+    this.sheetTitle.replaceChildren(widget ? widget.name : app ? app.name : 'New Tool');
     this.undoBtn.classList.toggle('hidden', !app);
     const sheetOpen = this.sheetOpen;
     this.bubble.classList.toggle('hidden', !(app && this.editing && !sheetOpen));
@@ -746,26 +835,57 @@ export class Shell {
   private renderMessages(): void {
     this.messagesEl.replaceChildren();
     if (!this.conversation.messages.length) {
-      const app = this.currentAppId ? appStore.get(this.currentAppId) : undefined;
+      const widget = this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+      const app = !widget && this.currentAppId ? appStore.get(this.currentAppId) : undefined;
       const ideas = app
         ? ['Make it prettier', 'Add a dark theme', 'Add a reminder notification', 'Fix anything broken']
-        : SUGGESTIONS;
+        : widget
+          ? ['Add another button', 'Change the colors', 'Show more live details', 'Make it larger']
+          : SUGGESTIONS;
+      const lead = app
+        ? `What should change in ${app.name}?`
+        : widget
+          ? `What should change in ${widget.name}?`
+          : 'Describe the tool or widget you want. Forgr makes it for you.';
       this.messagesEl.append(
         h('div', { class: 'empty-chat' },
-          h('p', { class: 'empty-lead' }, app ? `What should change in ${app.name}?` : 'Describe the tool you want. Forgr makes it for you.'),
-          h('div', { class: 'section-label' }, app ? 'Try' : 'Ideas'),
+          h('p', { class: 'empty-lead' }, lead),
+          h('div', { class: 'section-label' }, app || widget ? 'Try' : 'Ideas'),
           h('div', { class: 'group ideas' }, ...ideas.map((idea) =>
             h('button', { class: 'row idea', onclick: () => { this.input.value = idea; this.submit(); } },
               h('span', { class: 'row-title' }, idea), icon('chevron', 'icon row-icon'))))));
       return;
     }
     for (const m of this.conversation.messages) {
-      const el = m.card ? this.appCard(m.card) : this.bubbleFor(m.role, m.content);
+      const el = m.card ? this.appCard(m.card) : m.widgetCard ? this.widgetCard(m.widgetCard) : this.bubbleFor(m.role, m.content);
       // Only new messages slide in; reopening a chat shows history instantly.
       el.classList.add('restored');
       this.messagesEl.append(el);
     }
     this.scrollMessages();
+  }
+
+  private widgetCard(card: NonNullable<ChatMessage['widgetCard']>): HTMLElement {
+    const widget = customWidgetStore.get(card.widgetId);
+    if (!widget) {
+      return h('div', { class: 'app-card gone' }, h('span', { class: 'app-card-sub' }, 'This widget was deleted.'));
+    }
+    const sub = card.kind === 'created' ? `New widget · ${widget.size}` : `Updated widget · rev ${card.revision}`;
+    const open = h('button', { class: 'app-card-open' }, 'Preview');
+    open.addEventListener('click', () => {
+      this.collapseSheet();
+      this.showWidget('custom', widget.id);
+    });
+    const resolved = customWidgetStore.resolvePreview(widget);
+    return h('div', { class: 'app-card' },
+      resolved?.svg
+        ? h('span', { class: 'widget-card-chip', style: `background:${widget.backgroundColor}` },
+            h('img', { src: svgToDataUri(resolved.svg), alt: '', draggable: false }))
+        : h('span', { class: 'tile app-card-icon', style: `--tile:${widget.color}` }, widget.emoji),
+      h('div', { class: 'app-card-text' },
+        h('strong', {}, widget.name),
+        h('span', { class: 'app-card-sub' }, sub)),
+      h('div', { class: 'app-card-actions' }, open));
   }
 
   /** Card for an app the builder created or updated: Open it, or Undo the update. */
@@ -927,6 +1047,12 @@ export class Shell {
     // Continue from the last finished step when an earlier run was interrupted.
     const saved = retry ? await appStore.readJob(conversation.key) : null;
     if (saved?.restricted) fromLink = true;
+    const restricted = fromLink
+      ? {
+          createdIds: new Set<string>(saved?.createdAppIds ?? []),
+          createdWidgetIds: new Set<string>(saved?.createdWidgetIds ?? []),
+        }
+      : undefined;
     const job = { prompt: text, key: conversation.key };
     if (retry) {
       // Drop the failed answer; the user message stays as the prompt.
@@ -937,9 +1063,19 @@ export class Shell {
       this.messagesEl.append(this.bubbleFor('user', text));
       // Saved now so the request survives iOS killing Forgr mid-run.
       await appStore.writeChat(conversation.key, conversation.messages);
-      await appStore.writeJob(conversation.key, { prompt: text, input: [], answer: '', savedAt: Date.now(), restricted: fromLink });
+      await appStore.writeJob(conversation.key, {
+        prompt: text,
+        input: [],
+        answer: '',
+        savedAt: Date.now(),
+        restricted: fromLink,
+        ...(restricted ? {
+          createdAppIds: [...restricted.createdIds],
+          createdWidgetIds: [...restricted.createdWidgetIds],
+        } : {}),
+      });
       if (fromLink) {
-        this.messagesEl.append(h('div', { class: 'msg assistant note' }, 'Started from a link. This request can only create a new tool.'));
+        this.messagesEl.append(h('div', { class: 'msg assistant note' }, 'Started from a link. This request can only create a new tool or widget.'));
       }
     }
     const activity = new Activity();
@@ -951,6 +1087,7 @@ export class Shell {
     let toolsRan = 0;
     let lastToolArgs: Record<string, unknown> = {};
     const changedApps = new Map<string, 'created' | 'updated'>();
+    const changedWidgets = new Map<string, 'created' | 'updated'>();
     // Answers and errors go right after the timeline, like ChatGPT's thought block.
     const status = h('div', { class: 'status-anchor' });
     let ok = false;
@@ -966,10 +1103,25 @@ export class Shell {
     this.updateChrome();
 
     const current = this.currentAppId ? appStore.get(this.currentAppId) : undefined;
+    const currentWidget = !current && this.editingWidgetId ? customWidgetStore.get(this.editingWidgetId) : undefined;
+    const allApps = appStore.list();
+    const allWidgets = customWidgetStore.list();
+    const promptApps = restricted
+      ? allApps.filter((a) => restricted.createdIds.has(a.id))
+      : allApps;
+    const promptWidgets = restricted
+      ? allWidgets.filter((w) => restricted.createdWidgetIds.has(w.id))
+      : current
+        ? allWidgets.filter((w) => w.appId === current.id)
+        : allWidgets;
+    const scopedCurrent = restricted && current && !restricted.createdIds.has(current.id) ? undefined : current;
+    const scopedWidget = restricted && currentWidget && !restricted.createdWidgetIds.has(currentWidget.id)
+      ? undefined
+      : currentWidget;
     try {
       const answer = await this.agent(
         conversation.messages,
-        buildInstructions(current, appStore.list()),
+        buildInstructions(scopedCurrent, promptApps, promptWidgets, scopedWidget),
         {
           openApp: async (id) => {
             if (this.currentAppId === id && this.frame) await this.reloadCurrent();
@@ -977,8 +1129,15 @@ export class Shell {
             this.editing = true;
             this.updateChrome();
           },
+          openWidget: async (id, explicit = false) => {
+            if (!this.currentAppId) {
+              this.editingWidgetId = id;
+              this.updateChrome();
+            }
+            if (explicit || !this.sheetOpen) this.showWidget('custom', id);
+          },
           settle: () => new Promise((r) => window.setTimeout(r, 1200)),
-          ...(fromLink ? { restricted: { createdIds: new Set<string>() } } : {}),
+          ...(restricted ? { restricted } : {}),
           requestSecret: async (spec) => {
             activity.step(`Waiting for ${spec.label}`);
             const card = secretCard({
@@ -1056,7 +1215,17 @@ export class Shell {
               void appStore.clearJob(job.key);
               job.key = conversation.key;
             }
-            void appStore.writeJob(job.key, { prompt: job.prompt, input, answer, savedAt: Date.now(), restricted: fromLink });
+            void appStore.writeJob(job.key, {
+              prompt: job.prompt,
+              input,
+              answer,
+              savedAt: Date.now(),
+              restricted: fromLink,
+              ...(restricted ? {
+                createdAppIds: [...restricted.createdIds],
+                createdWidgetIds: [...restricted.createdWidgetIds],
+              } : {}),
+            });
           },
           onRetry: () => {
             reply.remove();
@@ -1065,7 +1234,16 @@ export class Shell {
           },
           onToolEnd: (name, ok, detail) => {
             toolsRan++;
-            if (!ok || !['create_app', 'write_app', 'edit_app', 'update_app_info'].includes(name)) return;
+            if (!ok) return;
+            if (['create_widget', 'update_widget'].includes(name)) {
+              let wid = String(lastToolArgs.id ?? '');
+              if (name === 'create_widget') wid = /"id":"([^"]+)"/.exec(detail)?.[1] ?? wid;
+              if (!wid) return;
+              const kind = name === 'create_widget' || changedWidgets.get(wid) === 'created' ? 'created' : 'updated';
+              changedWidgets.set(wid, kind);
+              return;
+            }
+            if (!['create_app', 'write_app', 'edit_app', 'update_app_info'].includes(name)) return;
             let id = String(lastToolArgs.id ?? '');
             if (name === 'create_app') id = /"id":"([^"]+)"/.exec(detail)?.[1] ?? id;
             if (!id) return;
@@ -1101,6 +1279,13 @@ export class Shell {
         conversation.messages.push({ role: 'assistant', content: `${kind === 'created' ? 'Created' : 'Updated'} tool "${app.name}" (version ${app.version}).`, card });
         this.messagesEl.insertBefore(this.appCard(card), status);
       }
+      for (const [widgetId, kind] of changedWidgets) {
+        const widget = customWidgetStore.get(widgetId);
+        if (!widget) continue;
+        const widgetCard = { widgetId, revision: widget.revision, kind };
+        conversation.messages.push({ role: 'assistant', content: `${kind === 'created' ? 'Created' : 'Updated'} widget "${widget.name}" (rev ${widget.revision}).`, widgetCard });
+        this.messagesEl.insertBefore(this.widgetCard(widgetCard), status);
+      }
       resultHaptic(NotificationType.Success);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1133,12 +1318,19 @@ export class Shell {
 
   // ---------------------------------------------------------------- modals
 
+  private runModalCleanup(): void {
+    const cleanup = this.modalCleanup;
+    this.modalCleanup = null;
+    cleanup?.();
+  }
+
   /**
    * Modal sheets use Capgo Sheets: drag down (or tap outside) to dismiss,
    * safe areas and keyboard handled by the library.
    */
   private showModal(build: (close: () => void) => Array<Node | null>, variant: 'sheet' | 'action' = 'sheet'): void {
     cancelAnimationFrame(this.pendingPresent);
+    this.runModalCleanup();
     this.modalLayer.replaceChildren();
     const sheet = document.createElement('cap-sheet') as CapSheet;
     sheet.setAttribute('content-placement', 'bottom');
@@ -1163,6 +1355,7 @@ export class Shell {
       // Let the dismiss animation finish before removing it.
       window.setTimeout(() => {
         if (this.modalLayer.contains(sheet)) {
+          this.runModalCleanup();
           this.modalLayer.replaceChildren();
           this.modalLayer.classList.add('hidden');
           this.syncNativeNavigation();
@@ -1198,7 +1391,7 @@ export class Shell {
           h('p', { class: 'secondary-text' }, 'When you send a message, it goes straight from your phone to OpenAI with your own ChatGPT account, with no server in between. With your permission, OpenAI receives:'),
           h('ul', { class: 'consent-list' },
             h('li', {}, 'Your messages and the photos or files you attach'),
-            h('li', {}, 'The code and errors of the tool you are working on'),
+            h('li', {}, 'The code, errors, and linked custom widget details (names, descriptions, linked tools) you are working on'),
             h('li', {}, 'What your tools ask the AI when they use it')),
           h('p', { class: 'secondary-text' }, `Saved keys and passwords are never sent. OpenAI handles this data under its privacy policy. If a tool you make uses cloud storage or sharing, only that tool's shared data is kept on Forgr Cloud.`),
           h('button', { class: 'btn mono', onclick: () => { settle(true); close(); } }, 'Allow'),
@@ -1304,7 +1497,7 @@ export class Shell {
         h('div', { class: 'group' },
           hasAiConsent()
             ? h('button', { class: 'row danger', onclick: () => { setAiConsent(false); close(); this.toast('AI data sharing turned off'); } },
-              h('div', { class: 'row-body' }, h('span', { class: 'row-title' }, 'Stop Sharing with OpenAI'), h('span', { class: 'row-sub' }, 'Allowed: messages, tool code and tool AI requests go to OpenAI')))
+              h('div', { class: 'row-body' }, h('span', { class: 'row-title' }, 'Stop Sharing with OpenAI'), h('span', { class: 'row-sub' }, 'Allowed: messages, tool code, widget metadata and tool AI requests go to OpenAI')))
             : h('button', { class: 'row accent', onclick: () => { close(); void this.askAiConsent(); } },
               h('div', { class: 'row-body' }, h('span', { class: 'row-title' }, 'Review AI Data Sharing'), h('span', { class: 'row-sub' }, 'Off: nothing is sent to the AI')))),
         h('p', { class: 'group-footer' }, 'Your tools, chats and files stay on this phone. We do not receive them.'),
@@ -1319,7 +1512,16 @@ export class Shell {
         h('p', { class: 'group-footer' }, `Stored in the ${SECURE_STORE}. The AI never sees them; your tools use them when they call their service.`),
         h('div', { class: 'section-label' }, 'Home Screen'),
         h('div', { class: 'group' },
-          h('button', { class: 'row', onclick: () => { close(); this.showWidget(); } },
+          h('button', { class: 'row', onclick: () => { close(); this.showWidget('custom'); } },
+            icon('sparkles', 'icon'),
+            h('div', { class: 'row-body' },
+              h('span', { class: 'row-title' }, 'Custom Widgets'),
+              h('span', { class: 'row-sub' }, (() => {
+                const count = customWidgetStore.list().length;
+                return count ? `${count} custom widget${count === 1 ? '' : 's'}` : 'Design interactive Home Screen widgets';
+              })())),
+            icon('chevron', 'icon row-icon')),
+          h('button', { class: 'row', onclick: () => { close(); this.showWidget('launcher'); } },
             icon('widget', 'icon'),
             h('div', { class: 'row-body' },
               h('span', { class: 'row-title' }, 'Quick Launch'),
@@ -1349,18 +1551,87 @@ export class Shell {
     });
   }
 
-  /** Home Screen widget: pick tools and how large the buttons are. */
-  showWidget(): void {
-    let size: WidgetSize = 'medium';
-    this.showModal((close) => {
-      const body = h('div', {});
-      const paint = () => {
+  /** Home Screen widgets: Custom Interactive Widgets and Quick Launch. */
+  showWidget(tab: 'custom' | 'launcher' = 'custom', selectedWidgetId?: string): void {
+    let activeTab = tab;
+    let launcherSize: WidgetSize = 'medium';
+    let selectedId = selectedWidgetId ?? customWidgetStore.getActiveId();
+    let customSize: WidgetSize = (selectedId ? customWidgetStore.get(selectedId)?.size : undefined) ?? 'medium';
+    let statusText: string | null = null;
+    let timerId = 0;
+    let lastHotspotSignature = '';
+
+    void customWidgetStore.reconcileFromNative().then((changed) => {
+      if (changed.length && body.isConnected) paint();
+    });
+
+    const body = h('div', {});
+    const tabsWrap = h('div', {});
+    let renderedTab: 'custom' | 'launcher' | null = null;
+    let closeModal = () => undefined;
+
+    const refreshPreviewImage = () => {
+      if (activeTab !== 'custom') return;
+      const widgets = customWidgetStore.list();
+      const selected = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
+      if (!selected) return;
+      const resolved = customWidgetStore.resolvePreview(selected);
+      if (widgetHotspotSignature(resolved) !== lastHotspotSignature) {
+        paint();
+        return;
+      }
+      const img = body.querySelector<HTMLImageElement>('.w-svg-img');
+      if (img && resolved?.svg) {
+        img.src = svgToDataUri(resolved.svg);
+        return;
+      }
+      paint();
+    };
+
+    const syncTimer = (widgets: CustomWidgetMeta[]) => {
+      window.clearInterval(timerId);
+      timerId = 0;
+      if (activeTab !== 'custom') return;
+      const selected = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
+      const hasRunningTimer = Boolean(selected && Object.values(selected.timers).some((t) => t.status === 'running'));
+      if (!hasRunningTimer) return;
+      timerId = window.setInterval(() => {
+        if (!body.isConnected || this.modalLayer.classList.contains('hidden')) {
+          window.clearInterval(timerId);
+          timerId = 0;
+          return;
+        }
+        refreshPreviewImage();
+      }, 1000);
+    };
+
+    const paint = () => {
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const focusContainer = activeEl && tabsWrap.contains(activeEl)
+        ? tabsWrap
+        : activeEl && body.contains(activeEl)
+          ? body
+          : null;
+      const focusKey = focusContainer
+        ? activeEl?.closest<HTMLElement>('[data-focus-key]')?.dataset.focusKey ?? null
+        : null;
+
+      if (renderedTab !== activeTab) {
+        renderedTab = activeTab;
+        tabsWrap.replaceChildren(buildWidgetsTabs(activeTab, (next) => {
+          activeTab = next;
+          paint();
+        }));
+      }
+
+      if (activeTab === 'launcher') {
+        syncTimer([]);
         body.replaceChildren(buildWidgetSettings({
           apps: appStore.list(),
           config: loadWidgetConfig(),
-          size,
+          size: launcherSize,
           onSize: (next) => {
-            size = next;
+            launcherSize = next;
             paint();
           },
           onConfig: (config, notice) => {
@@ -1370,13 +1641,183 @@ export class Shell {
             paint();
           },
         }));
+      } else {
+        const widgets = customWidgetStore.list();
+        if (selectedId && !widgets.some((w) => w.id === selectedId)) {
+          selectedId = widgets[0]?.id ?? null;
+        } else if (!selectedId && widgets.length) {
+          selectedId = customWidgetStore.getActiveId() ?? widgets[0].id;
+        }
+        const selectedWidget = (selectedId ? widgets.find((w) => w.id === selectedId) : undefined) ?? widgets[0];
+        lastHotspotSignature = selectedWidget ? widgetHotspotSignature(customWidgetStore.resolvePreview(selectedWidget)) : '';
+        syncTimer(widgets);
+
+        body.replaceChildren(buildCustomWidgetsSheet({
+          widgets,
+          selectedId,
+          activeId: customWidgetStore.getActiveId(),
+          size: customSize,
+          apps: appStore.list(),
+          statusText,
+          onSelect: (id) => {
+            selectedId = id;
+            customSize = customWidgetStore.get(id)?.size ?? 'medium';
+            statusText = null;
+            paint();
+          },
+          onSize: (next) => {
+            customSize = next;
+            paint();
+          },
+          onAction: async (widget, hotspot) => {
+            const actionWidgetId = widget.id;
+            if (hotspot.role === 'link') {
+              let actionOk = false;
+              if (widget.definition.actions?.some(action => action.id === hotspot.actionId)) {
+                try {
+                  await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
+                  actionOk = true;
+                } catch (error) {
+                  this.toast(error instanceof Error ? error.message : 'Action failed');
+                }
+              }
+              if (widget.appId && appStore.get(widget.appId)) {
+                closeModal();
+                if (this.currentAppId === widget.appId && this.bridge) {
+                  void this.bridge.flushWidgetEvents();
+                } else {
+                  await this.openApp(widget.appId);
+                }
+                return;
+              }
+              if (selectedId === actionWidgetId) {
+                statusText = actionOk ? `Triggered "${hotspot.label ?? hotspot.actionId}"` : null;
+                paint();
+              }
+              return;
+            }
+            try {
+              const res = await customWidgetStore.performAction(widget.id, hotspot.actionId, hotspot.id, hotspot.payload);
+              haptic();
+              if (selectedId === actionWidgetId) {
+                statusText = `Ran "${hotspot.label ?? hotspot.actionId}" · rev ${res.widget.revision}`;
+              }
+              paint();
+            } catch (error) {
+              this.toast(error instanceof Error ? error.message : 'Action failed');
+            }
+          },
+          onSetActive: async (widget) => {
+            const targetWidgetId = widget.id;
+            try {
+              await customWidgetStore.setActive(targetWidgetId);
+              haptic();
+              if (selectedId === targetWidgetId) {
+                statusText = 'Set as active Home Screen widget';
+              }
+              paint();
+            } catch (error) {
+              if (selectedId === targetWidgetId) {
+                statusText = null;
+              }
+              this.toast(error instanceof Error ? error.message : 'Could not set active widget');
+              paint();
+            }
+          },
+          onEdit: (widget) => {
+            if (this.running) {
+              this.toast('Finish the current request first');
+              return;
+            }
+            closeModal();
+            if (this.currentAppId) this.goHome();
+            if (widget) this.openChat(null, '', widget.id);
+            else this.openChat(null, 'Build a custom Home Screen widget for ', null);
+          },
+          onOpenApp: (appId) => {
+            closeModal();
+            if (appStore.get(appId)) void this.openApp(appId);
+          },
+          onDelete: async (widget) => {
+            try {
+              await customWidgetStore.delete(widget.id);
+              selectedId = customWidgetStore.getActiveId();
+              customSize = (selectedId ? customWidgetStore.get(selectedId)?.size : undefined) ?? 'medium';
+              statusText = null;
+              this.toast(`Deleted ${widget.name}`);
+              paint();
+            } catch (error) {
+              this.toast(error instanceof Error ? error.message : 'Could not delete widget');
+              paint();
+            }
+          },
+          onInstallTemplate: async (tpl) => {
+            try {
+              const created = await customWidgetStore.create({
+                name: tpl.name,
+                emoji: tpl.emoji,
+                color: tpl.color,
+                description: tpl.description,
+                size: tpl.size,
+                backgroundColor: tpl.backgroundColor,
+                definition: tpl.definition,
+                state: tpl.state,
+                origin: 'template',
+                activate: false,
+              });
+              selectedId = created.id;
+              customSize = created.size;
+              try {
+                await customWidgetStore.setActive(created.id);
+                statusText = `Added ${created.name}`;
+                haptic();
+              } catch (activationError) {
+                statusText = `Added ${created.name} (not active yet — tap Use on Home Screen to retry)`;
+                this.toast(activationError instanceof Error ? activationError.message : 'Widget added, but could not activate yet');
+              }
+              paint();
+            } catch (error) {
+              this.toast(error instanceof Error ? error.message : 'Could not add widget');
+              paint();
+            }
+          },
+        }));
+      }
+
+      if (focusKey) {
+        const scope = focusContainer === tabsWrap ? tabsWrap : body;
+        const nextTarget = Array.from(scope.querySelectorAll<HTMLElement>('[data-focus-key]'))
+          .find((el) => el.dataset.focusKey === focusKey);
+        nextTarget?.focus({ preventScroll: true });
+      }
+    };
+
+    const unsubStore = customWidgetStore.onChange(() => {
+      if (!body.isConnected || this.modalLayer.classList.contains('hidden')) return;
+      paint();
+    });
+
+    this.showModal((close) => {
+      const cleanupThisModal = () => {
+        window.clearInterval(timerId);
+        timerId = 0;
+        unsubStore();
+        if (this.modalCleanup === cleanupThisModal) {
+          this.modalCleanup = null;
+        }
       };
+      closeModal = () => {
+        cleanupThisModal();
+        close();
+      };
+      this.modalCleanup = cleanupThisModal;
       paint();
       return [
         h('header', { class: 'modal-nav' },
           h('span', {}),
-          h('h2', {}, 'Quick Launch'),
-          h('button', { class: 'text-btn strong', onclick: close }, 'Done')),
+          h('h2', {}, 'Widgets'),
+          h('button', { class: 'text-btn strong', onclick: closeModal }, 'Done')),
+        tabsWrap,
         body,
       ];
     });
@@ -1387,25 +1828,41 @@ export class Shell {
   private dismissPresentedSheet(): void {
     const sheet = this.modalLayer.querySelector('cap-sheet') as CapSheet | null;
     if (!sheet) return;
+    this.runModalCleanup();
     sheet.dismiss();
     this.modalLayer.classList.add('hidden');
     this.syncNativeNavigation();
   }
 
-  /** Opens the tool a widget button asked for. False when nothing was waiting, or the tour is still up. */
+  /** Opens the tool or custom widget asked for, and reconciles Home Screen widget changes. */
   private async openFromWidget(): Promise<boolean> {
     if (this.widgetLaunching) return false;
     this.widgetLaunching = true;
     try {
       const launch = await peekWidgetLaunch();
-      if (!launch || document.body.classList.contains('onboarding-open')) return false;
+      if (!launch || document.body.classList.contains('onboarding-open')) {
+        await customWidgetStore.reconcileFromNative().catch(() => undefined);
+        void this.bridge?.flushWidgetEvents();
+        return false;
+      }
       await acknowledgeWidgetLaunch(launch.messageIds);
+      await customWidgetStore.reconcileFromNative(launch.widgetId).catch(() => undefined);
+      void this.bridge?.flushWidgetEvents();
       this.dismissPresentedSheet();
       if (!launch.appId) {
-        if (this.currentAppId) this.goHome();
+        if (launch.widgetId && customWidgetStore.get(launch.widgetId)) {
+          this.showWidget('custom', launch.widgetId);
+        } else if (this.currentAppId) {
+          this.goHome();
+        }
         return true;
       }
-      if (appStore.get(launch.appId) && this.currentAppId !== launch.appId) await this.openApp(launch.appId);
+      if (appStore.get(launch.appId)) {
+        if (this.currentAppId !== launch.appId) await this.openApp(launch.appId);
+        else void this.bridge?.flushWidgetEvents();
+      } else if (launch.widgetId && customWidgetStore.get(launch.widgetId)) {
+        this.showWidget('custom', launch.widgetId);
+      }
       return true;
     } finally {
       this.widgetLaunching = false;
@@ -1442,6 +1899,7 @@ export class Shell {
     if (this.pendingPresent) {
       cancelAnimationFrame(this.pendingPresent);
       this.pendingPresent = 0;
+      this.runModalCleanup();
       this.modalLayer.replaceChildren();
       this.modalLayer.classList.add('hidden');
       this.syncNativeNavigation();
@@ -1464,6 +1922,11 @@ function toolLabel(name: string, args: Record<string, unknown>): string {
     case 'list_apps': return 'Looking at your tools';
     case 'read_skill': return `Reading Capgo skill: ${String(args.name ?? '')}`;
     case 'list_skills': return 'Checking Capgo skills';
+    case 'list_widgets': return 'Looking at your widgets';
+    case 'read_widget': return `Reading widget ${customWidgetStore.get(String(args.id))?.name ?? ''}`.trim();
+    case 'create_widget': return `Creating widget ${String(args.name ?? '')}`.trim();
+    case 'update_widget': return `Updating widget ${customWidgetStore.get(String(args.id))?.name ?? ''}`.trim();
+    case 'open_widget': return 'Opening widget preview';
     case 'list_cloud': return 'Looking at your cloud';
     case 'deploy_function': return `Deploying server function ${String(args.name ?? '')}`;
     case 'set_secret': return `Saving secret ${String(args.name ?? '')}`;
@@ -1489,6 +1952,9 @@ function beginLabel(name: string): string {
     case 'read_app': return 'Reading the tool';
     case 'read_skill':
     case 'list_skills': return 'Checking Capgo skills';
+    case 'create_widget': return 'Designing the widget';
+    case 'update_widget': return 'Updating the widget';
+    case 'read_widget': return 'Reading the widget';
     default: return 'Preparing the next step';
   }
 }

@@ -6,8 +6,9 @@ const LINK_HOSTS = new Set([LINK_HOST, 'www.forgr.ee', 'mapp-site.digitalshift-e
 
 export type LinkAction =
   | { action: 'build'; prompt: string; name?: string }
-  | { action: 'open'; app: string }
+  | { action: 'open'; app: string; widget?: string }
   | { action: 'edit'; app: string; prompt?: string }
+  | { action: 'widget'; id?: string }
   | { action: 'join'; code: string }
   | { action: 'home' };
 
@@ -43,7 +44,20 @@ export function parseLink(url: string): LinkAction | null {
     }
     case 'open': {
       const app = clean(q.get('app'));
-      return app ? { action: 'open', app } : null;
+      if (!app) return null;
+      const widget = clean(q.get('widget'));
+      return {
+        action: 'open',
+        app,
+        ...(widget ? { widget } : {}),
+      };
+    }
+    case 'widget': {
+      const id = clean(q.get('id'));
+      return {
+        action: 'widget',
+        ...(id ? { id } : {}),
+      };
     }
     case 'edit': {
       const app = clean(q.get('app'));
@@ -67,5 +81,18 @@ export function buildLink(action: string, params: Record<string, string>): strin
   return `https://${LINK_HOST}/l/${action}${query ? `?${query}` : ''}`;
 }
 
-/** Tools an auto-started link run may use: it can create a new app, nothing else. */
-export const LINK_SAFE_TOOLS = new Set(['create_app', 'read_app', 'edit_app', 'write_app', 'get_app_logs', 'list_skills', 'read_skill', 'ask_user']);
+/** Tools an auto-started link run may use: it can create a new app or widget, nothing else. */
+export const LINK_SAFE_TOOLS = new Set([
+  'create_app',
+  'read_app',
+  'edit_app',
+  'write_app',
+  'get_app_logs',
+  'create_widget',
+  'read_widget',
+  'update_widget',
+  'open_widget',
+  'list_skills',
+  'read_skill',
+  'ask_user',
+]);
