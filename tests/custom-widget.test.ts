@@ -1141,4 +1141,124 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       warnSpy.mockRestore();
     }
   });
+
+  test('serializes store-wide active switches, tolerates secondary demote failures, and adopts post-write native actions without retry', async () => {
+    const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 12));
+    const memFs = createMemoryFs();
+    let failDemoteWrite = false;
+    let injectPostWriteAction = false;
+    let postWriteUpdateCount = 0;
+
+    const fsWithHook = {
+      ...memFs.fs,
+      writeFile: async (opts: { path: string; data: string | Blob }) => {
+        if (failDemoteWrite && opts.path === 'mapp/widgets/a/widget.json') {
+          throw new Error('demote disk error');
+        }
+        return memFs.fs.writeFile(opts);
+      },
+    };
+
+    const kit: WidgetKitAdapter = {
+      ...createSpyKit().kit,
+      getTemplateActivity: async (opts) => {
+        await delay();
+        return CapgoWidgetKit.getTemplateActivity(opts);
+      },
+      updateTemplateActivity: async (opts) => {
+        await delay();
+        if (opts.activityId === 'post-write-w') {
+          postWriteUpdateCount += 1;
+        }
+        const res = await CapgoWidgetKit.updateTemplateActivity(opts);
+        if (injectPostWriteAction && opts.activityId === 'post-write-w') {
+          injectPostWriteAction = false;
+          await CapgoWidgetKit.performTemplateAction({
+            activityId: opts.activityId,
+            actionId: 'add-cup',
+            sourceId: 'add-cup',
+          });
+        }
+        return res;
+      },
+    };
+
+    const store = new CustomWidgetStore(fsWithHook, kit);
+
+    // 1) Overlapping setActive('b') and setActive('c') leave only 'c' marked isDefault natively.
+    await store.create({
+      id: 'a',
+      name: 'Widget A',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: true,
+    });
+    await store.create({
+      id: 'b',
+      name: 'Widget B',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: false,
+    });
+    await store.create({
+      id: 'c',
+      name: 'Widget C',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+      activate: false,
+    });
+
+    await Promise.all([store.setActive('b'), store.setActive('c')]);
+    expect(store.getActiveId()).toBe('c');
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'a' })).activity?.definition.metadata?.isDefault).toBe(false);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'b' })).activity?.definition.metadata?.isDefault).toBe(false);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'c' })).activity?.definition.metadata?.isDefault).toBe(true);
+
+    // 2) Secondary demotion write error is non-fatal: resolves active widget, emits change, and warns.
+    await store.setActive('a');
+    let changeEvents = 0;
+    const unsub = store.onChange(() => { changeEvents += 1; });
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      failDemoteWrite = true;
+      const switched = await store.setActive('b');
+      expect(switched.id).toBe('b');
+      expect(store.getActiveId()).toBe('b');
+      expect(changeEvents).toBe(1);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('Failed to sync default flag');
+    } finally {
+      failDemoteWrite = false;
+      warnSpy.mockRestore();
+      unsub();
+    }
+
+    // 3) Post-write Home Screen action adopts newer native state directly in 1 updateTemplateActivity call with 0 warnings.
+    await store.create({
+      id: 'post-write-w',
+      name: 'Post Write',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 3, goal: 8 },
+      activate: false,
+    });
+    const postWriteWarnSpy = spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      injectPostWriteAction = true;
+      postWriteUpdateCount = 0;
+      const updated = await store.setState('post-write-w', { goal: 10 }, true);
+      expect(postWriteUpdateCount).toBe(1);
+      expect(postWriteWarnSpy).toHaveBeenCalledTimes(0);
+      expect(updated.state).toEqual({ cups: 4, goal: 10 });
+      expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'post-write-w' })).activity?.state).toEqual({
+        cups: 4,
+        goal: 10,
+      });
+    } finally {
+      postWriteWarnSpy.mockRestore();
+    }
+  });
 });
