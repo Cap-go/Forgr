@@ -18,6 +18,7 @@ if (!('localStorage' in globalThis)) {
 }
 
 const { CustomWidgetStore, customWidgetStore } = await import('../src/widget/custom');
+type WidgetKitAdapter = import('../src/widget/custom').WidgetKitAdapter;
 const { STARTER_WIDGETS } = await import('../src/widget/templates');
 const {
   MAX_WIDGET_HOTSPOTS,
@@ -731,5 +732,165 @@ describe('custom widgets bidirectional CapgoWidgetKit integration', () => {
       if (prevWindow === undefined) delete (globalThis as unknown as { window?: unknown }).window;
       else (globalThis as unknown as { window?: unknown }).window = prevWindow;
     }
+  });
+
+  test('startup syncAll skips updateTemplateActivity on active widgets, delete propagates transient unavailability, and setState recovers from interleaved actions', async () => {
+    const createMemoryFs = () => {
+      const files = new Map<string, string>();
+      return {
+        files,
+        fs: {
+          readdir: async ({ path }: { path: string }) => {
+            const prefix = `${path}/`;
+            const dirs = new Set<string>();
+            for (const key of files.keys()) {
+              if (!key.startsWith(prefix)) continue;
+              const rest = key.slice(prefix.length).split('/')[0];
+              if (rest) dirs.add(rest);
+            }
+            return {
+              files: [...dirs].map((name) => ({ name, type: 'directory' as const, size: 0, mtime: 0, uri: `file://${prefix}${name}` })),
+            };
+          },
+          readFile: async ({ path }: { path: string }) => {
+            const data = files.get(path);
+            if (data === undefined) throw Object.assign(new Error('File does not exist'), { code: 'ENOENT' });
+            return { data };
+          },
+          writeFile: async ({ path, data }: { path: string; data: string | Blob }) => {
+            files.set(path, typeof data === 'string' ? data : await data.text());
+            return { uri: `file://${path}` };
+          },
+          rmdir: async ({ path }: { path: string }) => {
+            const prefix = `${path}/`;
+            for (const key of [...files.keys()]) {
+              if (key === path || key.startsWith(prefix)) files.delete(key);
+            }
+          },
+        },
+      };
+    };
+
+    // 1) syncAll skips updateTemplateActivity for active native activities even when openUrl differs,
+    //    and initializes missing native activities via startTemplateWidget.
+    let updateCalls = 0;
+    let startCalls = 0;
+    const syncKit: WidgetKitAdapter = {
+      getTemplateActivity: (opts) => CapgoWidgetKit.getTemplateActivity(opts),
+      listTemplateActivities: () => CapgoWidgetKit.listTemplateActivities(),
+      startTemplateWidget: async (opts) => {
+        startCalls += 1;
+        return CapgoWidgetKit.startTemplateWidget(opts);
+      },
+      updateTemplateActivity: async (opts) => {
+        updateCalls += 1;
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+      endTemplateActivity: (opts) => CapgoWidgetKit.endTemplateActivity(opts),
+      performTemplateAction: (opts) => CapgoWidgetKit.performTemplateAction(opts),
+      listTemplateEvents: (opts) => CapgoWidgetKit.listTemplateEvents(opts),
+      acknowledgeTemplateEvents: (opts) => CapgoWidgetKit.acknowledgeTemplateEvents(opts),
+      reloadWidgets: (opts) => CapgoWidgetKit.reloadWidgets(opts),
+    };
+    const memFs1 = createMemoryFs();
+    const syncStoreA = new CustomWidgetStore(memFs1.fs, syncKit);
+    await syncStoreA.create({
+      id: 'sync-active',
+      name: 'Active One',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 2, goal: 8 },
+    });
+    await syncStoreA.create({
+      id: 'sync-missing',
+      name: 'Missing One',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 1, goal: 8 },
+    });
+
+    const rawStore = JSON.parse(localStorage.getItem('capgo-widget-kit-preview-store-v2')!) as {
+      activities: Record<string, { openUrl?: string }>;
+    };
+    rawStore.activities['sync-active'].openUrl = 'mapp://widget?id=stale-url';
+    delete rawStore.activities['sync-missing'];
+    localStorage.setItem('capgo-widget-kit-preview-store-v2', JSON.stringify(rawStore));
+
+    updateCalls = 0;
+    startCalls = 0;
+    const syncStoreB = new CustomWidgetStore(memFs1.fs, syncKit);
+    await syncStoreB.syncAll();
+    expect(updateCalls).toBe(0);
+    expect(startCalls).toBe(1);
+    expect((await CapgoWidgetKit.getTemplateActivity({ activityId: 'sync-missing' })).activity?.status).toBe('active');
+
+    // 2) Transient "Filesystem unavailable" error in deleteWidgetDir propagates without switching
+    //    into fallback storage, allowing a clean filesystem retry once storage recovers.
+    const memFs2 = createMemoryFs();
+    let failRmdir = true;
+    let rmdirAttempts = 0;
+    const retryFs = {
+      ...memFs2.fs,
+      rmdir: async (opts: { path: string }) => {
+        rmdirAttempts += 1;
+        if (failRmdir) throw new Error('IndexedDB unavailable');
+        await memFs2.fs.rmdir(opts);
+      },
+    };
+    const retryStore = new CustomWidgetStore(retryFs, CapgoWidgetKit);
+    await retryStore.create({
+      id: 'retry-del',
+      name: 'Retry Delete',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 0, goal: 8 },
+    });
+    await expect(retryStore.delete('retry-del')).rejects.toThrow('IndexedDB unavailable');
+    expect(retryStore.get('retry-del')).toBeDefined();
+    expect(memFs2.files.has('mapp/widgets/retry-del/widget.json')).toBe(true);
+
+    failRmdir = false;
+    await retryStore.delete('retry-del');
+    expect(rmdirAttempts).toBe(2);
+    expect(retryStore.get('retry-del')).toBeUndefined();
+    expect(memFs2.files.has('mapp/widgets/retry-del/widget.json')).toBe(false);
+
+    // 3) Interleaved Home Screen action between setState read and updateTemplateActivity write is recovered.
+    const memFs3 = createMemoryFs();
+    let injectInterleavedAction = false;
+    let updateAttempts = 0;
+    const racingKit: WidgetKitAdapter = {
+      ...syncKit,
+      updateTemplateActivity: async (opts) => {
+        updateAttempts += 1;
+        if (injectInterleavedAction) {
+          injectInterleavedAction = false;
+          await CapgoWidgetKit.performTemplateAction({
+            activityId: opts.activityId,
+            actionId: 'add-cup',
+            sourceId: 'add-cup',
+          });
+        }
+        return CapgoWidgetKit.updateTemplateActivity(opts);
+      },
+    };
+    const raceStore = new CustomWidgetStore(memFs3.fs, racingKit);
+    await raceStore.create({
+      id: 'water-race',
+      name: 'Water Race',
+      size: 'small',
+      definition: STARTER_WIDGETS[0].definition,
+      state: { cups: 3, goal: 8 },
+    });
+
+    injectInterleavedAction = true;
+    updateAttempts = 0;
+    const merged = await raceStore.setState('water-race', { goal: 10 }, true);
+    expect(updateAttempts).toBe(2);
+    expect(merged.state.cups).toBe(4);
+    expect(merged.state.goal).toBe(10);
+    const nativeAfter = (await CapgoWidgetKit.getTemplateActivity({ activityId: 'water-race' })).activity;
+    expect(nativeAfter?.state.cups).toBe(4);
+    expect(nativeAfter?.state.goal).toBe(10);
   });
 });

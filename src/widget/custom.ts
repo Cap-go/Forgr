@@ -69,18 +69,6 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
-  }
-  if (value && typeof value === 'object') {
-    const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
-}
-
 function newWidgetId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(5));
   return Array.from(bytes, (b) => b.toString(36).padStart(2, '0')).join('').slice(0, 8);
@@ -155,6 +143,19 @@ type Listener = () => void;
 
 export type WidgetFsAdapter = Pick<typeof Filesystem, 'readdir' | 'readFile' | 'writeFile' | 'rmdir'>;
 
+export type WidgetKitAdapter = Pick<
+  typeof CapgoWidgetKit,
+  | 'getTemplateActivity'
+  | 'listTemplateActivities'
+  | 'startTemplateWidget'
+  | 'updateTemplateActivity'
+  | 'endTemplateActivity'
+  | 'performTemplateAction'
+  | 'listTemplateEvents'
+  | 'acknowledgeTemplateEvents'
+  | 'reloadWidgets'
+>;
+
 /** Stores user-designed interactive Home Screen widgets and keeps them synced both ways with CapgoWidgetKit. */
 export class CustomWidgetStore {
   private widgets: CustomWidgetMeta[] = [];
@@ -165,9 +166,11 @@ export class CustomWidgetStore {
   private listeners = new Set<Listener>();
   private useFallbackStorage = false;
   private readonly fs: WidgetFsAdapter;
+  private readonly kit: WidgetKitAdapter;
 
-  constructor(fs: WidgetFsAdapter = Filesystem) {
+  constructor(fs: WidgetFsAdapter = Filesystem, kit: WidgetKitAdapter = CapgoWidgetKit) {
     this.fs = fs;
+    this.kit = kit;
   }
 
   onChange(fn: Listener): () => void {
@@ -232,10 +235,7 @@ export class CustomWidgetStore {
         recursive: true,
       });
     } catch (error) {
-      if (isFilesystemUnavailableError(error)) {
-        this.useFallbackStorage = true;
-        this.saveFallbackMap();
-      } else if (!isNotFoundError(error)) {
+      if (!isNotFoundError(error)) {
         throw error;
       }
     }
@@ -340,32 +340,30 @@ export class CustomWidgetStore {
     try {
       const defWithMeta = this.definitionWithMeta(widget, options?.isDefault);
       const openUrl = widgetOpenUrl(widget);
-      const existing = await CapgoWidgetKit.getTemplateActivity({ activityId: widget.id }).catch(() => ({ activity: null }));
+      const existing = await this.kit.getTemplateActivity({ activityId: widget.id }).catch(() => ({ activity: null }));
       if (existing.activity && existing.activity.status === 'active') {
+        // Startup sync only ensures missing widgets exist natively; calling updateTemplateActivity
+        // would overwrite concurrent Home Screen actions via non-atomic native read-modify-write.
         if (options?.createOnly) {
-          const defUnchanged = canonicalJson(existing.activity.definition) === canonicalJson(defWithMeta);
-          const urlUnchanged = existing.activity.openUrl === openUrl;
-          if (defUnchanged && urlUnchanged) {
-            return existing.activity;
-          }
+          return existing.activity;
         }
-        const res = await CapgoWidgetKit.updateTemplateActivity({
+        const res = await this.kit.updateTemplateActivity({
           activityId: widget.id,
           definition: defWithMeta,
           ...(options?.includeState !== false ? { state: cloneJson(widget.state) } : {}),
           openUrl,
         });
-        await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+        await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
         return res.activity ?? null;
       }
 
-      const res = await CapgoWidgetKit.startTemplateWidget({
+      const res = await this.kit.startTemplateWidget({
         activityId: widget.id,
         definition: defWithMeta,
         state: cloneJson(widget.state),
         openUrl,
       });
-      await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+      await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
       return res.activity ?? null;
     } catch {
       return null;
@@ -562,18 +560,65 @@ export class CustomWidgetStore {
 
   /**
    * Updates widget state locally and natively.
-   * When `merge` is true, reconciles native state before merging so recent Home Screen actions
-   * are retained; the merge itself is read-modify-write because CapgoWidgetKit exposes state replacement.
+   * When `merge` is true, compares native revisions before and after `updateTemplateActivity` and
+   * replays any newly arrived template action events if a Home Screen tap landed mid-update.
    */
   async setState(id: string, state: SvgTemplateState, merge = true): Promise<CustomWidgetMeta> {
     const safeId = assertSafeWidgetId(id);
     await this.load();
-    this.require(safeId);
-    if (merge) {
-      await this.reconcileFromNative(safeId);
+    const widget = this.require(safeId);
+    if (!merge) {
+      return this.update(safeId, { state: cloneJson(state) });
     }
+
+    try {
+      const beforeEvents = await this.kit.listTemplateEvents({ activityId: safeId }).catch(() => ({ events: [] }));
+      const knownEventIds = new Set(beforeEvents.events.map((e) => e.eventId));
+      const beforeRes = await this.kit.getTemplateActivity({ activityId: safeId }).catch(() => ({ activity: null }));
+      if (beforeRes.activity && beforeRes.activity.status === 'active') {
+        let beforeRev = beforeRes.activity.revision;
+        let baseState = cloneJson(beforeRes.activity.state);
+        const defWithMeta = this.definitionWithMeta(widget);
+        const openUrl = widgetOpenUrl(widget);
+
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const mergedState = mergeJson(baseState, state);
+          const res = await this.kit.updateTemplateActivity({
+            activityId: safeId,
+            definition: defWithMeta,
+            state: mergedState,
+            openUrl,
+          });
+          const applied = res.activity;
+          if (!applied) break;
+          if (applied.revision > beforeRev + 1 && attempt < 2) {
+            const afterEvents = await this.kit.listTemplateEvents({ activityId: safeId }).catch(() => ({ events: [] }));
+            const newEvents = afterEvents.events.filter((e) => !knownEventIds.has(e.eventId));
+            for (const ev of afterEvents.events) knownEventIds.add(ev.eventId);
+            if (newEvents.length > 0) {
+              const latestEvent = [...newEvents].sort((a, b) => b.createdAt - a.createdAt)[0];
+              baseState = cloneJson(latestEvent.state);
+              beforeRev = applied.revision;
+              continue;
+            }
+          }
+          widget.state = cloneJson(applied.state);
+          widget.timers = cloneJson(applied.timers);
+          widget.revision = applied.revision;
+          widget.updatedAt = applied.updatedAt;
+          await this.writeWidgetFile(widget);
+          await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+          this.emit();
+          return widget;
+        }
+      }
+    } catch {
+      // Fall back to local update + pushToNative if native state update is unavailable.
+    }
+
+    await this.reconcileFromNative(safeId);
     const latest = this.require(safeId);
-    const nextState = merge ? mergeJson(latest.state, state) : cloneJson(state);
+    const nextState = mergeJson(latest.state, state);
     return this.update(safeId, { state: nextState });
   }
 
@@ -587,12 +632,12 @@ export class CustomWidgetStore {
     const widget = this.require(id);
     await this.reconcileFromNative(id);
 
-    const existing = await CapgoWidgetKit.getTemplateActivity({ activityId: id }).catch(() => ({ activity: null }));
+    const existing = await this.kit.getTemplateActivity({ activityId: id }).catch(() => ({ activity: null }));
     if (!existing.activity || existing.activity.status !== 'active') {
       await this.pushToNative(widget);
     }
 
-    const res = await CapgoWidgetKit.performTemplateAction({
+    const res = await this.kit.performTemplateAction({
       activityId: id,
       actionId,
       ...(sourceId ? { sourceId } : {}),
@@ -604,7 +649,7 @@ export class CustomWidgetStore {
     widget.revision = res.activity.revision;
     widget.updatedAt = res.activity.updatedAt;
     await this.writeWidgetFile(widget);
-    await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
+    await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND }).catch(() => undefined);
     this.emit();
     return { widget, event: res.event };
   }
@@ -652,8 +697,8 @@ export class CustomWidgetStore {
       }
     }
     try {
-      await CapgoWidgetKit.endTemplateActivity({ activityId: safeId });
-      await CapgoWidgetKit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND });
+      await this.kit.endTemplateActivity({ activityId: safeId });
+      await this.kit.reloadWidgets({ kind: CUSTOM_WIDGET_KIND });
     } catch {
       // Ignore off-device errors.
     }
@@ -675,10 +720,10 @@ export class CustomWidgetStore {
     try {
       const records: SvgTemplateActivityRecord[] = id
         ? []
-        : (await CapgoWidgetKit.listTemplateActivities()).activities;
+        : (await this.kit.listTemplateActivities()).activities;
 
       if (id) {
-        const single = await CapgoWidgetKit.getTemplateActivity({ activityId: id });
+        const single = await this.kit.getTemplateActivity({ activityId: id });
         if (single.activity) records.push(single.activity);
       }
 
@@ -705,10 +750,10 @@ export class CustomWidgetStore {
   async listPendingEvents(widgetIds?: string[]): Promise<SvgTemplateActionEvent[]> {
     try {
       if (widgetIds && widgetIds.length === 1) {
-        const res = await CapgoWidgetKit.listTemplateEvents({ activityId: widgetIds[0], unacknowledgedOnly: true });
+        const res = await this.kit.listTemplateEvents({ activityId: widgetIds[0], unacknowledgedOnly: true });
         return res.events;
       }
-      const res = await CapgoWidgetKit.listTemplateEvents({ unacknowledgedOnly: true });
+      const res = await this.kit.listTemplateEvents({ unacknowledgedOnly: true });
       if (!widgetIds) return res.events;
       const allowed = new Set(widgetIds);
       return res.events.filter((e) => allowed.has(e.activityId));
@@ -720,7 +765,7 @@ export class CustomWidgetStore {
   async acknowledgeEvents(eventIds: string[], activityId?: string): Promise<void> {
     if (!eventIds.length && !activityId) return;
     try {
-      await CapgoWidgetKit.acknowledgeTemplateEvents({
+      await this.kit.acknowledgeTemplateEvents({
         ...(eventIds.length ? { eventIds } : {}),
         ...(activityId ? { activityId } : {}),
       });
