@@ -35,3 +35,6 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 -dontwarn org.apache.cordova.**
+
+# Room constructs WorkManager's database by reflection during AndroidX startup.
+-keep class androidx.work.impl.WorkDatabase_Impl { public <init>(); }
