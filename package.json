@@ -1,7 +1,7 @@
 {
   "name": "mapp",
   "private": true,
-  "version": "1.3.7",
+  "version": "1.3.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -50,7 +50,6 @@
     "@capgo/capacitor-sheets": "^9.0.3",
     "@capgo/capacitor-speech-recognition": "^9.0.0",
     "@capgo/capacitor-speech-synthesis": "^9.0.0",
-    "@capgo/capacitor-updater": "^9.1.0",
     "@capgo/capacitor-volume-buttons": "^9.0.0",
     "@capgo/capacitor-widget-kit": "^9.0.3",
     "@capgo/http-stream": "file:./plugins/http-stream",

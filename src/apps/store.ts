@@ -29,7 +29,7 @@ export interface MiniAppMeta {
 }
 
 /*
- * Every app is one folder, like a Capgo live update bundle:
+ * Every app is one folder:
  *
  *   mapp/apps/<id>/manifest.json   name, icon, version (source of truth)
  *   mapp/apps/<id>/index.html      current code

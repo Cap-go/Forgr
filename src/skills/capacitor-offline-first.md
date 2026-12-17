@@ -1,6 +1,6 @@
 ---
 name: capacitor-offline-first
-description: Designs and implements offline-first data in Capacitor apps - local SQLite source of truth with @capgo/capacitor-fast-sql (`FastSQL.connect`, `KeyValueStore`), an outbox/sync queue, delta pulls, conflict resolution, @capacitor/network `networkStatusChange`, background sync with @capgo/capacitor-background-task, and why localStorage/IndexedDB get evicted and service workers break plugin injection in native WebViews. Use when the app must work without internet, data disappears after iOS storage pressure, sync duplicates or loses writes, or `Plugin not implemented` appears after adding a service worker. Do not use for migrating an existing SQLite plugin (sqlite-to-fast-sql), shipping web bundle updates offline (capgo-live-updates), HTTP security/certificate pinning (capacitor-security), or general performance (capacitor-performance).
+description: Designs and implements offline-first data in Capacitor apps - local SQLite source of truth with @capgo/capacitor-fast-sql (`FastSQL.connect`, `KeyValueStore`), an outbox/sync queue, delta pulls, conflict resolution, @capacitor/network `networkStatusChange`, background sync with @capgo/capacitor-background-task, and why localStorage/IndexedDB get evicted and service workers break plugin injection in native WebViews. Use when the app must work without internet, data disappears after iOS storage pressure, sync duplicates or loses writes, or `Plugin not implemented` appears after adding a service worker. Do not use for migrating an existing SQLite plugin (sqlite-to-fast-sql), HTTP security/certificate pinning (capacitor-security), or general performance (capacitor-performance).
 ---
 
 # Offline-First Capacitor Apps
@@ -16,7 +16,6 @@ TRIGGER when:
 
 Do not use:
 - Replacing `@capacitor-community/sqlite` / Ionic secure storage: `sqlite-to-fast-sql`
-- Getting new web code to devices (OTA): `capgo-live-updates`
 - Encryption key storage, SSL pinning: `capacitor-security`
 - Query speed / bridge overhead tuning: `capacitor-performance`
 

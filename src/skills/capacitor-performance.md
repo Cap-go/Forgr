@@ -21,7 +21,6 @@ Do not use:
 - Getting logs off a device -> `ios-android-logs`.
 - Offline storage design / SQLite migration -> `capacitor-offline-first`, `sqlite-to-fast-sql`.
 - Splash screen setup -> `capacitor-splash-screen`; keyboard resize jank -> `capacitor-keyboard`.
-- OTA bundle size and delta updates -> `capgo-live-updates`.
 
 ## Procedure
 

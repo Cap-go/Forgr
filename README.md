@@ -2,14 +2,13 @@
 
 # Forgr
 
-Personal app builder for iOS and Android (Capacitor 8 + Capgo). Sign in with ChatGPT, describe an app, and the AI builds it on your phone. Each user owns their apps locally.
+Personal app builder for iOS and Android (Capacitor 9). Sign in with ChatGPT, describe an app, and the AI builds it on your phone. Each user owns their apps locally.
 
 - **Sign in with ChatGPT** (OAuth 2 + PKCE, plan usage scopes), same flow as Capgo Browser. Tokens in Keychain/Keystore.
 - **Builder agent** on the OpenAI Responses API with the user's plan token. Tools in the `mapp` namespace: list/read/create/write/edit apps, open app, read runtime logs, and bundled **Capgo skills** (`src/skills/*.md`).
 - **Mini apps** are single-file HTML documents stored with `@capacitor/filesystem`, run in a sandboxed iframe with `window.mapp` (storage, haptics, camera, location, notifications, share, clipboard, native HTTP, `ai.chat`). Every change is versioned, Undo restores the previous one.
 - **Three-finger pinch** inside any app opens the switcher: Home, Edit (floating chat), or another app. Spread to go back.
 - **Home Screen widgets** (`@capgo/capacitor-widget-kit`): supports both **Custom Widgets** (AI-designed or starter SVG templates with interactive tap overlays on iOS, labeled action buttons on Android, timers, multi-frame layouts, and bidirectional `mapp.widget.*` sync with tools) and **Quick Launch** (Settings → Home Screen → Quick Launch pins tools as Open, Tiny, Regular, or Big buttons). Requires iOS 17+ or Android.
-- **Capgo live updates** (`@capgo/capacitor-updater`, app `app.capgo.mapp`, channel `production`) ship shell updates OTA.
 
 ## Develop
 
@@ -23,7 +22,6 @@ bun run build && bunx cap sync
 ## Ship
 
 ```bash
-# OTA (JS/CSS only): shipped by the Capgo Release workflow (see Capgo CI below), never by hand.
 
 # Native (TestFlight)
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -38,6 +36,11 @@ Use the App Store Connect admin API key (`-authenticationKey*` flags) for cloud 
 Manual uploads to the CI-managed channel (`bundle upload` to `production` from a laptop or any other script) are not supported: they bypass the workflow's release tag, live update floor, source-order and native metadata guards. To ship a live update outside the automatic trigger, run **Capgo Release** manually (`workflow_dispatch`) with `release_target=auto`, which keeps the native-change detection; force `release_target=ota` only after checking that nothing native changed since the release tag (native paths and the Capacitor runtime resolved in `bun.lock`), because a forced target skips that detection. Set `allow_rollback=true` only after checking that the run's commit should replace the channel's current web content (an intentional rollback).
 
 ## Capgo CI
+
+Forgr 1.3.8 uses native builds only. Pushes run verification. Dispatch native builds manually.
+The previous workflow below is retained for reference. Bundle uploads and baseline publication are paused.
+
+### Previous release flow
 
 The **Capgo Release** workflow (`.github/workflows/capgo.yml`) runs typecheck, test and build on every pull request. On each push to `main` that matches its path filters (anything outside `website/`, `store/`, `cloud/`, `renovate.json` and Markdown files, except `src/**/*.md`) it decides between a Capgo live update and a native release: a manual `release_target` wins, then any native change since the release tag (`ios/` including `ForgrWidget`, `android/`, `capacitor.config.*`, the native parts of `plugins/*`, any `Package.swift` or `*.podspec`, or a new `@capacitor/core|ios|android` version in `bun.lock`) means native, otherwise `bundle releaseType` decides. Live updates are delta bundles `<version>+build.<run>.<attempt>.<sha7>`; a native release builds iOS (app + widget) and Android on Capgo Build, then uploads the same web build as the native baseline `<version>+native.<run>.<attempt>.<sha7>` and moves the release tag. Every `build request` passes `--output-upload --output-retention 7d`, so each build can be downloaded or installed in the Capgo cloud simulator for 7 days.
 
@@ -84,43 +87,8 @@ store/icon     1024 icon
 
 ## App Review notes
 
-Every App Store submission must carry the live update disclosure in App Store
-Connect > App Review Information > Notes. The text is in
-`store/app-review-notes.md`. Users see the same disclosure in Settings > Live
-updates.
-
-The release workflow submits native release builds to App Review on its own
-and does not set these notes. So before anything starts a native release (a
-push to `main` that touches native paths, or a manual `release_target=native`
-run), check that the block is already in the Notes of the version being
-submitted in App Store Connect, and add it there first if it is missing.
-
-Live updates are only for bug fixes and small improvements to existing
-features. A new feature, a new permission or a change to the app's purpose
-must ship as a native release (`release_target=native`, `build_mode=release`),
-even when only `src/` changes. The workflow routes `src/`-only changes to a
-live update automatically, so this is a rule for whoever merges and releases:
-the in-app text and the App Review notes both promise it. A later manual
-native run does not stop the live update that the merge push already started,
-so for any such change (call it a store-only change: a new feature, a new
-permission or a change of purpose) prevent it before merging:
-
-1. In the PR, bump the root `package.json` version above the version
-   in the stores (a native release requires a new version).
-2. Merge with `[skip ci]` in the merge (squash) commit message, so the push to
-   `main` starts no Capgo Release run and no live update.
-3. Dispatch the Capgo Release workflow from `main` with
-   `release_target=native`, `build_mode=release`, `native_platform=both`,
-   after the review notes are in App Store Connect (see above).
-4. Until a native release succeeds whose commit contains every store-only
-   change merged this way (the `capgo-native-<channel>` tag has moved to a
-   commit that includes all of them; a store-only change merged after a
-   release was dispatched needs another native release), merge nothing else to `main`
-   without `[skip ci]`, and dispatch no manual live update
-   (`release_target=ota` or `auto`), even one that only checks for native
-   changes. Either would publish a live update built from a tree that already
-   contains the store-only change. If the native release fails, fix it and re-run it
-   before resuming normal merges or live updates.
+See `store/app-review-notes.md`. This version ships its interface inside the native app.
+Use native builds for all changes while the updater is removed.
 
 ## Store assets
 

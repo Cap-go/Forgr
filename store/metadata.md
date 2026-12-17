@@ -17,8 +17,7 @@
 
 Builds: 1.0.0 (1) uploaded 2026-10-11.
 
-App Review notes: paste the block from `store/app-review-notes.md` into
-App Review Information > Notes on every submission (Guideline 2.5.19 live update disclosure).
+App Review notes: see `store/app-review-notes.md` for the reviewer walkthrough.
 
 ## Positioning (App Review 2.5.2 / 4.7)
 

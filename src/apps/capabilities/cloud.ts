@@ -54,7 +54,7 @@ const spaceId = (args: Record<string, unknown>) => str(args, 'spaceId').toUpperC
 export const spacesGroup: CapabilityGroup = {
   group: 'spaces',
   plugin: 'Forgr Cloud shared spaces',
-  summary: 'Share data with other people who use Forgr. A space is an isolated shared database; the owner shares an invite code/link, members join and every member\'s apps read and write it, with live updates. Put the data format in the description so other people\'s apps can use it.',
+  summary: 'Share data with other people who use Forgr. A space is an isolated shared database; the owner shares an invite code/link, members join and every member\'s apps read and write it, with real-time data sync. Put the data format in the description so other people\'s apps can use it.',
   capabilities: [
     {
       name: 'spaces.create',
@@ -134,7 +134,7 @@ export const spacesGroup: CapabilityGroup = {
       name: 'spaces.subscribe',
       params: ['spaceId'],
       signature: '(spaceId) -> true',
-      doc: 'Live updates while the app is open; reconnects automatically.',
+      doc: 'Real-time data sync while the app is open; reconnects automatically.',
       events: ['spaces.change'],
       run: async (args, ctx) => {
         const id = spaceId(args);

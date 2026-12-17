@@ -1,6 +1,5 @@
 ---
 name: capacitor-plugins
-description: Pick, install, and wire up Capacitor plugins for native features (camera, filesystem, geolocation, biometrics, in-app purchases, social login, SQLite, calendar, contacts, health, BLE, NFC, etc.). Covers official @capacitor/* packages (Capacitor 8.5 stable, 9 alpha on next) plus the 145-package @capgo/* index, native permission keys (Info.plist, AndroidManifest, variables.gradle minSdk), npx cap sync / cap ls verification, and errors like '"Camera" plugin is not implemented on ios', 'unable to find plugin', UNIMPLEMENTED, and OS-PLUG-* codes. Use for "which plugin should I use for X", adding a plugin, or a plugin call failing after install. Do not use for push setup (capacitor-push-notifications), splash assets (capacitor-splash-screen), keyboard layout (capacitor-keyboard), deep links (capacitor-deep-linking), OTA updates (capgo-live-updates), upgrading plugin source code (capacitor-plugin-upgrades), or adding SPM to a plugin (capacitor-plugin-spm-support).
 ---
 
 # Capacitor Plugins
@@ -22,7 +21,6 @@ Do not use (load the sibling skill instead):
 - Splash screen assets and timing: `capacitor-splash-screen`
 - Keyboard overlap, accessory bar, resize: `capacitor-keyboard`
 - Universal Links / App Links: `capacitor-deep-linking`
-- OTA live updates: `capgo-live-updates`
 - Migrating plugin *source code* across Capacitor majors: `capacitor-plugin-upgrades` (and `capacitor-plugin-upgrade-v8-to-v9`)
 - Adding Swift Package Manager support to a plugin: `capacitor-plugin-spm-support`; moving an app to SPM: `cocoapods-to-spm`
 - AppDelegate/SceneDelegate lifecycle changes: `capacitor-uiscene-migration`
@@ -156,7 +154,6 @@ Capgo plugins: `references/capgo-plugin-index.md` (145 packages: install, platfo
 | In-app browser with JS injection, `postMessage`, screenshots | `@capgo/capacitor-inappbrowser` |
 | WebView killed in background, relaunch | `@capgo/capacitor-webview-guardian` |
 | App Attest / Play Integrity | `@capgo/capacitor-app-attest` |
-| OTA live updates | `@capgo/capacitor-updater` (setup: `capgo-live-updates`) |
 | Dev live reload | `@capgo/capacitor-live-reload` |
 
 Traps:

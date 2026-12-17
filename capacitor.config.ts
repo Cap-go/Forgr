@@ -18,11 +18,6 @@ const config: CapacitorConfig = {
     androidScheme: 'https',
   },
   plugins: {
-    CapacitorUpdater: {
-      autoUpdate: true,
-      defaultChannel: 'production',
-      appReadyTimeout: 10000,
-    },
     SecureStoragePlugin: {},
     Keyboard: {
       resize: 'native',
